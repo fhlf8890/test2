@@ -26,8 +26,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lightweight Discord Gateway WebSocket client built directly on OkHttp and org.json.
- * Includes a token-free pre-flight REST check (`GET /users/@me`) and consistent client
- * profile fallback (Android -> Chrome Web) if the gateway rejects the initial handshake.
+ * Uses a single consistent client profile and treats close code 4004 as strictly fatal
+ * (no retries) so Discord isn't hammered after rejecting a token.
  * Never logs raw tokens.
  */
 class DiscordGatewayClient(
@@ -41,15 +41,9 @@ class DiscordGatewayClient(
         .retryOnConnectionFailure(true)
         .build()
 
-    private val restClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build()
-
     private var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
-    private var connectJob: Job? = null
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -69,12 +63,6 @@ class DiscordGatewayClient(
     @Volatile
     private var isReady = false
 
-    @Volatile
-    private var useWebProfileFallback = false
-
-    @Volatile
-    private var tokenVerifiedViaRest = false
-
     private var connectedAtEpochMs: Long = 0L
     private val sessionStartedAtEpochMs = AtomicLong(0L)
     private val socketGeneration = AtomicLong(0L)
@@ -84,23 +72,6 @@ class DiscordGatewayClient(
     private val reconnectAttempt = AtomicInteger(0)
     private val awaitingHeartbeatAck = AtomicBoolean(false)
     private val intentionallyStopped = AtomicBoolean(true)
-
-    fun verifyTokenOnly(rawToken: String, onComplete: (Boolean, String) -> Unit) {
-        if (scope.coroutineContext[Job]?.isActive != true) {
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        }
-        val cleaned = sanitizeToken(rawToken)
-        if (cleaned.isEmpty()) {
-            onComplete(false, "Empty token")
-            return
-        }
-        scope.launch {
-            val shape = describeTokenShape(cleaned)
-            onLog("Check: $shape")
-            val result = checkTokenRest(cleaned)
-            onComplete(result.valid, result.summary)
-        }
-    }
 
     fun connect(token: String, config: RpcConfig, activeGame: DetectedGame? = null) {
         val cleanedToken = sanitizeToken(token)
@@ -112,7 +83,6 @@ class DiscordGatewayClient(
         if (scope.coroutineContext[Job]?.isActive != true) {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
-        connectJob?.cancel()
         reconnectJob?.cancel()
         reconnectJob = null
         heartbeatJob?.cancel()
@@ -120,8 +90,6 @@ class DiscordGatewayClient(
 
         intentionallyStopped.set(false)
         isReady = false
-        useWebProfileFallback = false
-        tokenVerifiedViaRest = false
         currentToken = cleanedToken
         currentConfig = config
         currentActiveGame = activeGame
@@ -132,20 +100,8 @@ class DiscordGatewayClient(
         sessionStartedAtEpochMs.set(System.currentTimeMillis())
 
         onStateChange(ConnectionState.Connecting)
-
-        // Pre-flight check confirms whether Discord accepts this token string via REST
-        connectJob = scope.launch {
-            onLog("Token shape: ${describeTokenShape(cleanedToken)}")
-            val restCheck = checkTokenRest(cleanedToken)
-            if (intentionallyStopped.get()) return@launch
-            if (restCheck.definiteUnauthorized) {
-                intentionallyStopped.set(true)
-                onStateChange(ConnectionState.Error(ErrorKind.AUTH_FAILED, restCheck.summary))
-                return@launch
-            }
-            tokenVerifiedViaRest = restCheck.valid
-            openSocket()
-        }
+        onLog("Token shape: ${describeTokenShape(cleanedToken)}")
+        openSocket()
     }
 
     fun updatePresence(config: RpcConfig, activeGame: DetectedGame? = currentActiveGame) {
@@ -164,8 +120,6 @@ class DiscordGatewayClient(
         val wasAlreadyStopped = intentionallyStopped.getAndSet(true)
         isReady = false
         socketGeneration.incrementAndGet()
-        connectJob?.cancel()
-        connectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         heartbeatJob?.cancel()
@@ -194,47 +148,6 @@ class DiscordGatewayClient(
         disconnect()
         scope.cancel()
         httpClient.dispatcher.executorService.shutdown()
-        restClient.dispatcher.executorService.shutdown()
-    }
-
-    private fun checkTokenRest(token: String): RestCheckResult {
-        return try {
-            val request = Request.Builder()
-                .url(REST_ME_URL)
-                .header("Authorization", token)
-                .header("User-Agent", USER_AGENT_WEB)
-                .build()
-            restClient.newCall(request).execute().use { response ->
-                val code = response.code
-                val body = response.body?.string().orEmpty()
-                when (code) {
-                    200 -> {
-                        val user = runCatching { JSONObject(body) }.getOrNull()
-                        val name = user?.optString("username")?.ifBlank { null } ?: "OK"
-                        onLog("REST /users/@me → 200 ($name)")
-                        RestCheckResult(valid = true, definiteUnauthorized = false, summary = "Valid ($name)")
-                    }
-
-                    401 -> {
-                        onLog("REST /users/@me → 401 Unauthorized")
-                        RestCheckResult(
-                            valid = false,
-                            definiteUnauthorized = true,
-                            summary = "REST 401 · Token invalid/expired",
-                        )
-                    }
-
-                    else -> {
-                        onLog("REST /users/@me → HTTP $code")
-                        RestCheckResult(valid = false, definiteUnauthorized = false, summary = "HTTP $code")
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            val msg = e.javaClass.simpleName
-            onLog("REST check skipped ($msg)")
-            RestCheckResult(valid = false, definiteUnauthorized = false, summary = msg)
-        }
     }
 
     private fun openSocket() {
@@ -246,20 +159,14 @@ class DiscordGatewayClient(
         oldSocket?.cancel()
 
         val generation = socketGeneration.incrementAndGet()
-        val profile = if (useWebProfileFallback) "web" else "android"
-        val url = if (useWebProfileFallback) GATEWAY_URL_V10 else GATEWAY_URL_V9
-        onLog("Opening $url ($profile)")
+        onLog("Opening $GATEWAY_URL_V9")
 
-        val requestBuilder = Request.Builder().url(url)
-        if (useWebProfileFallback) {
-            requestBuilder
-                .header("Origin", "https://discord.com")
-                .header("User-Agent", USER_AGENT_WEB)
-        } else {
-            requestBuilder.header("User-Agent", USER_AGENT_ANDROID)
-        }
+        val request = Request.Builder()
+            .url(GATEWAY_URL_V9)
+            .header("User-Agent", USER_AGENT_ANDROID)
+            .build()
 
-        webSocket = httpClient.newWebSocket(requestBuilder.build(), object : WebSocketListener() {
+        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (generation != socketGeneration.get()) return
                 onLog("Socket opened (HTTP ${response.code})")
@@ -294,18 +201,9 @@ class DiscordGatewayClient(
 
                 when (code) {
                     CLOSE_AUTH_FAILED -> {
-                        // If REST already proved the token is valid, try the Chrome Web fingerprint once
-                        if (tokenVerifiedViaRest && !useWebProfileFallback) {
-                            useWebProfileFallback = true
-                            onLog("Token valid via REST — retrying with Web profile")
-                            scope.launch {
-                                delay(1000L)
-                                if (!intentionallyStopped.get()) openSocket()
-                            }
-                        } else {
-                            intentionallyStopped.set(true)
-                            onStateChange(ConnectionState.Error(ErrorKind.AUTH_FAILED, detail))
-                        }
+                        // 4004 is strictly non-reconnectable; stop immediately to protect the account
+                        intentionallyStopped.set(true)
+                        onStateChange(ConnectionState.Error(ErrorKind.AUTH_FAILED, detail))
                     }
 
                     CLOSE_INVALID_API_VERSION,
@@ -460,18 +358,10 @@ class DiscordGatewayClient(
 
     private fun sendIdentify(socket: WebSocket) {
         val token = currentToken ?: return
-        val properties = if (useWebProfileFallback) {
-            JSONObject().apply {
-                put("os", "Windows")
-                put("browser", "Chrome")
-                put("device", "")
-            }
-        } else {
-            JSONObject().apply {
-                put("os", "Android")
-                put("browser", "Discord Android")
-                put("device", "samsung")
-            }
+        val properties = JSONObject().apply {
+            put("os", "Android")
+            put("browser", "Discord Android")
+            put("device", "samsung")
         }
         val emptyPresence = JSONObject().apply {
             put("since", 0)
@@ -611,19 +501,9 @@ class DiscordGatewayClient(
         return "len=${token.length}, dots=$dots, ws=$spaces"
     }
 
-    private data class RestCheckResult(
-        val valid: Boolean,
-        val definiteUnauthorized: Boolean,
-        val summary: String,
-    )
-
     companion object {
-        private const val REST_ME_URL = "https://discord.com/api/v9/users/@me"
         private const val GATEWAY_URL_V9 = "wss://gateway.discord.gg/?v=9&encoding=json"
-        private const val GATEWAY_URL_V10 = "wss://gateway.discord.gg/?v=10&encoding=json"
         private const val USER_AGENT_ANDROID = "Discord-Android/260015"
-        private const val USER_AGENT_WEB =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         private const val NORMAL_CLOSE_CODE = 1000
         private const val CLOSE_AUTH_FAILED = 4004
