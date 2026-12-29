@@ -154,7 +154,7 @@ fun TokenBottomSheet(
                     PasswordVisualTransformation()
                 },
                 keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Password,
+                    keyboardType = KeyboardType.Ascii,
                     autoCorrectEnabled = false,
                 ),
                 shape = RoundedCornerShape(18.dp),
@@ -265,7 +265,7 @@ fun TokenBottomSheet(
                             color = MaterialTheme.colorScheme.primary,
                         )
                         Spacer(modifier = Modifier.height(2.dp))
-                        connectionLogs.takeLast(8).forEach { line ->
+                        connectionLogs.takeLast(12).forEach { line ->
                             Text(
                                 text = line,
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
