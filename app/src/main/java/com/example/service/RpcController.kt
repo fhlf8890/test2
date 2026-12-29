@@ -6,15 +6,25 @@ import android.content.Intent
 import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
 import com.example.data.DiscordGatewayClient
+import com.example.data.GameDetector
 import com.example.data.RpcPreferences
 import com.example.model.ActivityKind
 import com.example.model.ConnectionState
+import com.example.model.DetectedGame
 import com.example.model.ErrorKind
+import com.example.model.LaunchableApp
 import com.example.model.RpcConfig
 import com.example.model.RpcRuntimeState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Single lightweight process-wide coordinator shared by MainActivity,
@@ -24,8 +34,14 @@ class RpcController(context: Context) {
 
     private val appContext = context.applicationContext
     val preferences = RpcPreferences(appContext)
+    val gameDetector = GameDetector(appContext)
 
-    private val _runtimeState = MutableStateFlow(RpcRuntimeState())
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var gamePollingJob: Job? = null
+
+    private val _runtimeState = MutableStateFlow(
+        RpcRuntimeState(hasUsageAccess = gameDetector.hasUsageAccess())
+    )
     val runtimeState: StateFlow<RpcRuntimeState> = _runtimeState.asStateFlow()
 
     val config: StateFlow<RpcConfig> = preferences.config
@@ -42,34 +58,49 @@ class RpcController(context: Context) {
             connectionState is ConnectionState.Connecting ||
             connectionState is ConnectionState.Reconnecting
 
-        _runtimeState.value = RpcRuntimeState(
+        val detected = if (enabled) current.detectedGame else null
+
+        _runtimeState.value = current.copy(
             connectionState = connectionState,
             isEnabled = enabled,
             activeSinceEpochMs = activeSince,
+            detectedGame = detected,
+            hasUsageAccess = gameDetector.hasUsageAccess(),
         )
+
+        if (enabled && config.value.autoDetectGames) {
+            startGamePollingIfNeeded()
+        } else {
+            stopGamePolling()
+        }
+
         syncQuickSettingsTile()
-        SamsungRpcService.refreshNotificationIfRunning(appContext, connectionState, config.value)
+        SamsungRpcService.refreshNotificationIfRunning(
+            appContext,
+            connectionState,
+            config.value,
+            detected,
+        )
     }
 
-    /**
-     * Requests the foreground service to start broadcasting "samsung".
-     * Returns false if no token is saved.
-     */
     fun startRpc(): Boolean {
         val token = preferences.getToken()
         if (token.isNullOrBlank()) {
-            _runtimeState.value = RpcRuntimeState(
+            _runtimeState.value = _runtimeState.value.copy(
                 connectionState = ConnectionState.Error(ErrorKind.TOKEN_MISSING),
                 isEnabled = false,
                 activeSinceEpochMs = null,
+                detectedGame = null,
             )
             syncQuickSettingsTile()
             return false
         }
-        _runtimeState.value = RpcRuntimeState(
+        val hasUsage = gameDetector.hasUsageAccess()
+        _runtimeState.value = _runtimeState.value.copy(
             connectionState = ConnectionState.Connecting,
             isEnabled = true,
             activeSinceEpochMs = System.currentTimeMillis(),
+            hasUsageAccess = hasUsage,
         )
         syncQuickSettingsTile()
         val intent = Intent(appContext, SamsungRpcService::class.java).apply {
@@ -79,18 +110,20 @@ class RpcController(context: Context) {
             ContextCompat.startForegroundService(appContext, intent)
             true
         } catch (_: Exception) {
-            // Fall back to direct connect if FGS start was temporarily restricted
             connectGatewayInternal()
             true
         }
     }
 
     fun stopRpc() {
+        stopGamePolling()
         gatewayClient.disconnect()
-        _runtimeState.value = RpcRuntimeState(
+        _runtimeState.value = _runtimeState.value.copy(
             connectionState = ConnectionState.Offline,
             isEnabled = false,
             activeSinceEpochMs = null,
+            detectedGame = null,
+            hasUsageAccess = gameDetector.hasUsageAccess(),
         )
         syncQuickSettingsTile()
         try {
@@ -109,6 +142,31 @@ class RpcController(context: Context) {
         }
     }
 
+    fun refreshUsageAccess() {
+        val granted = gameDetector.hasUsageAccess()
+        val current = _runtimeState.value
+        _runtimeState.value = current.copy(hasUsageAccess = granted)
+        if (granted && current.isRunningOrConnecting && config.value.autoDetectGames) {
+            startGamePollingIfNeeded()
+        } else if (!granted) {
+            stopGamePolling()
+            if (current.detectedGame != null) {
+                updateDetectedGame(null)
+            }
+        }
+    }
+
+    fun listInstalledApps(): List<LaunchableApp> {
+        return gameDetector.listLaunchableApps(config.value.customGamePackages)
+    }
+
+    fun toggleCustomGamePackage(packageName: String) {
+        preferences.toggleCustomGamePackage(packageName)
+        if (_runtimeState.value.isRunningOrConnecting && config.value.autoDetectGames) {
+            controllerScope.launch { pollForegroundGameOnce() }
+        }
+    }
+
     fun dismissError() {
         if (_runtimeState.value.connectionState is ConnectionState.Error) {
             _runtimeState.value = _runtimeState.value.copy(connectionState = ConnectionState.Offline)
@@ -119,7 +177,7 @@ class RpcController(context: Context) {
     fun saveToken(rawToken: String): Boolean {
         val saved = preferences.saveToken(rawToken)
         if (saved && _runtimeState.value.connectionState is ConnectionState.Error) {
-            _runtimeState.value = RpcRuntimeState(connectionState = ConnectionState.Offline)
+            _runtimeState.value = _runtimeState.value.copy(connectionState = ConnectionState.Offline)
         }
         syncQuickSettingsTile()
         return saved
@@ -140,6 +198,7 @@ class RpcController(context: Context) {
         activityKind: ActivityKind = config.value.activityKind,
         showElapsedTimer: Boolean = config.value.showElapsedTimer,
         syncCustomBubble: Boolean = config.value.syncCustomBubble,
+        autoDetectGames: Boolean = config.value.autoDetectGames,
     ) {
         preferences.updatePresence(
             activityName = activityName,
@@ -148,14 +207,30 @@ class RpcController(context: Context) {
             activityKind = activityKind,
             showElapsedTimer = showElapsedTimer,
             syncCustomBubble = syncCustomBubble,
+            autoDetectGames = autoDetectGames,
         )
         val updated = preferences.config.value
+        val activeGame = if (updated.autoDetectGames) {
+            _runtimeState.value.detectedGame
+        } else {
+            null
+        }
+        if (!updated.autoDetectGames && _runtimeState.value.detectedGame != null) {
+            _runtimeState.value = _runtimeState.value.copy(detectedGame = null)
+        }
+
         if (_runtimeState.value.isRunningOrConnecting) {
-            gatewayClient.updatePresence(updated)
+            if (updated.autoDetectGames) {
+                startGamePollingIfNeeded()
+            } else {
+                stopGamePolling()
+            }
+            gatewayClient.updatePresence(updated, activeGame)
             SamsungRpcService.refreshNotificationIfRunning(
                 appContext,
                 _runtimeState.value.connectionState,
                 updated,
+                activeGame,
             )
             syncQuickSettingsTile()
         }
@@ -172,29 +247,111 @@ class RpcController(context: Context) {
     internal fun connectGatewayInternal() {
         val token = preferences.getToken()
         if (token.isNullOrBlank()) {
-            _runtimeState.value = RpcRuntimeState(
+            _runtimeState.value = _runtimeState.value.copy(
                 connectionState = ConnectionState.Error(ErrorKind.TOKEN_MISSING),
                 isEnabled = false,
                 activeSinceEpochMs = null,
+                detectedGame = null,
             )
             syncQuickSettingsTile()
             return
         }
-        gatewayClient.connect(token, preferences.config.value)
+        val initialGame = if (config.value.autoDetectGames && gameDetector.hasUsageAccess()) {
+            when (val res = gameDetector.checkForegroundGame(config.value.customGamePackages)) {
+                is GameDetector.ForegroundResult.Playing -> res.game
+                else -> null
+            }
+        } else {
+            null
+        }
+        _runtimeState.value = _runtimeState.value.copy(
+            detectedGame = initialGame,
+            hasUsageAccess = gameDetector.hasUsageAccess(),
+        )
+        gatewayClient.connect(token, preferences.config.value, initialGame)
+        if (config.value.autoDetectGames) {
+            startGamePollingIfNeeded()
+        }
     }
 
     internal fun disconnectGatewayInternal() {
+        stopGamePolling()
         gatewayClient.disconnect()
     }
 
     internal fun handleServiceTimeout() {
+        stopGamePolling()
         gatewayClient.disconnect()
-        _runtimeState.value = RpcRuntimeState(
+        _runtimeState.value = _runtimeState.value.copy(
             connectionState = ConnectionState.Error(ErrorKind.SERVICE_TIMEOUT),
             isEnabled = false,
             activeSinceEpochMs = null,
+            detectedGame = null,
         )
         syncQuickSettingsTile()
+    }
+
+    private fun startGamePollingIfNeeded() {
+        if (gamePollingJob?.isActive == true) return
+        if (!config.value.autoDetectGames) return
+        if (!gameDetector.hasUsageAccess()) return
+
+        gamePollingJob = controllerScope.launch {
+            while (isActive && _runtimeState.value.isRunningOrConnecting && config.value.autoDetectGames) {
+                pollForegroundGameOnce()
+                delay(POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopGamePolling() {
+        gamePollingJob?.cancel()
+        gamePollingJob = null
+    }
+
+    private fun pollForegroundGameOnce() {
+        val result = gameDetector.checkForegroundGame(config.value.customGamePackages)
+        when (result) {
+            GameDetector.ForegroundResult.NoPermission -> {
+                _runtimeState.value = _runtimeState.value.copy(hasUsageAccess = false)
+                if (_runtimeState.value.detectedGame != null) {
+                    updateDetectedGame(null)
+                }
+                stopGamePolling()
+            }
+
+            GameDetector.ForegroundResult.KeepPrevious -> {
+                // Keep showing the active game while pulling down notification shade, etc.
+            }
+
+            GameDetector.ForegroundResult.NoGame -> {
+                if (_runtimeState.value.detectedGame != null) {
+                    updateDetectedGame(null)
+                }
+            }
+
+            is GameDetector.ForegroundResult.Playing -> {
+                val previous = _runtimeState.value.detectedGame
+                if (previous?.packageName != result.game.packageName) {
+                    updateDetectedGame(result.game)
+                }
+            }
+        }
+    }
+
+    private fun updateDetectedGame(game: DetectedGame?) {
+        val current = _runtimeState.value
+        _runtimeState.value = current.copy(detectedGame = game)
+        if (current.isRunningOrConnecting) {
+            gatewayClient.updatePresence(config.value, game)
+            SamsungRpcService.refreshNotificationIfRunning(
+                appContext,
+                current.connectionState,
+                config.value,
+                game,
+            )
+            syncQuickSettingsTile()
+        }
     }
 
     fun syncQuickSettingsTile() {
@@ -206,5 +363,9 @@ class RpcController(context: Context) {
         } catch (_: Exception) {
             // Ignored if tile hasn't been added yet
         }
+    }
+
+    companion object {
+        private const val POLL_INTERVAL_MS = 4000L
     }
 }

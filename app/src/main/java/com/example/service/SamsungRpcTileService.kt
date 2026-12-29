@@ -52,10 +52,10 @@ class SamsungRpcTileService : TileService() {
             runtime.connectionState is ConnectionState.Live -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val detected = if (config.autoDetectGames) runtime.detectedGame else null
                     val custom = config.customStatus.trim()
-                    tile.subtitle = custom.ifEmpty {
-                        getString(R.string.qs_tile_active_subtitle)
-                    }
+                    tile.subtitle = detected?.displayName
+                        ?: custom.ifEmpty { getString(R.string.qs_tile_active_subtitle) }
                 }
             }
 

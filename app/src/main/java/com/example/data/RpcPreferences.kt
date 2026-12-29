@@ -79,6 +79,7 @@ class RpcPreferences(context: Context) {
         activityKind: ActivityKind = _config.value.activityKind,
         showElapsedTimer: Boolean = _config.value.showElapsedTimer,
         syncCustomBubble: Boolean = _config.value.syncCustomBubble,
+        autoDetectGames: Boolean = _config.value.autoDetectGames,
     ) {
         val safeName = activityName.take(64)
         val safeStatus = customStatus.take(RpcConfig.MAX_STATUS_LENGTH)
@@ -90,6 +91,18 @@ class RpcPreferences(context: Context) {
             .putInt(KEY_ACTIVITY_TYPE, activityKind.discordType)
             .putBoolean(KEY_SHOW_TIMER, showElapsedTimer)
             .putBoolean(KEY_SYNC_BUBBLE, syncCustomBubble)
+            .putBoolean(KEY_AUTO_DETECT_GAMES, autoDetectGames)
+            .apply()
+        _config.value = readConfig()
+    }
+
+    fun toggleCustomGamePackage(packageName: String) {
+        val current = _config.value.customGamePackages.toMutableSet()
+        if (!current.add(packageName)) {
+            current.remove(packageName)
+        }
+        prefs.edit()
+            .putStringSet(KEY_CUSTOM_GAME_PACKAGES, current)
             .apply()
         _config.value = readConfig()
     }
@@ -122,6 +135,9 @@ class RpcPreferences(context: Context) {
         val presets = readPresets()
         val hasToken = !prefs.getString(KEY_TOKEN_CIPHER, null).isNullOrEmpty() &&
             !prefs.getString(KEY_TOKEN_IV, null).isNullOrEmpty()
+        val customGames = prefs.getStringSet(KEY_CUSTOM_GAME_PACKAGES, null)
+            ?.toSet()
+            ?: emptySet()
         return RpcConfig(
             activityName = prefs.getString(KEY_ACTIVITY_NAME, RpcConfig.DEFAULT_ACTIVITY_NAME)
                 ?: RpcConfig.DEFAULT_ACTIVITY_NAME,
@@ -132,6 +148,8 @@ class RpcPreferences(context: Context) {
             ),
             showElapsedTimer = prefs.getBoolean(KEY_SHOW_TIMER, true),
             syncCustomBubble = prefs.getBoolean(KEY_SYNC_BUBBLE, true),
+            autoDetectGames = prefs.getBoolean(KEY_AUTO_DETECT_GAMES, true),
+            customGamePackages = customGames,
             presets = presets,
             hasToken = hasToken,
         )
@@ -184,6 +202,8 @@ class RpcPreferences(context: Context) {
         private const val KEY_ACTIVITY_TYPE = "activity_type"
         private const val KEY_SHOW_TIMER = "show_elapsed_timer"
         private const val KEY_SYNC_BUBBLE = "sync_custom_bubble"
+        private const val KEY_AUTO_DETECT_GAMES = "auto_detect_games"
+        private const val KEY_CUSTOM_GAME_PACKAGES = "custom_game_packages"
         private const val KEY_PRESETS = "status_presets"
     }
 }

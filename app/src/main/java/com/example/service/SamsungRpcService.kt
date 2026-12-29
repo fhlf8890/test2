@@ -16,6 +16,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.SamRpcApp
 import com.example.model.ConnectionState
+import com.example.model.DetectedGame
 import com.example.model.RpcConfig
 
 class SamsungRpcService : Service() {
@@ -43,6 +44,7 @@ class SamsungRpcService : Service() {
                     context = this,
                     state = controller.runtimeState.value.connectionState,
                     config = controller.config.value,
+                    detectedGame = controller.runtimeState.value.detectedGame,
                 )
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -91,6 +93,7 @@ class SamsungRpcService : Service() {
             context: Context,
             state: ConnectionState,
             config: RpcConfig,
+            detectedGame: DetectedGame? = null,
         ) {
             if (!isServiceRunning) return
             if (state is ConnectionState.Offline || state is ConnectionState.Error) {
@@ -107,7 +110,7 @@ class SamsungRpcService : Service() {
             }
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             ensureChannel(context)
-            manager.notify(NOTIFICATION_ID, buildNotification(context, state, config))
+            manager.notify(NOTIFICATION_ID, buildNotification(context, state, config, detectedGame))
         }
 
         private fun ensureChannel(context: Context) {
@@ -133,6 +136,7 @@ class SamsungRpcService : Service() {
             context: Context,
             state: ConnectionState,
             config: RpcConfig,
+            detectedGame: DetectedGame?,
         ): Notification {
             val openAppIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -160,11 +164,16 @@ class SamsungRpcService : Service() {
                 else -> context.getString(R.string.notification_title_connecting)
             }
 
+            val activeActivity = if (config.autoDetectGames && detectedGame != null) {
+                detectedGame.displayName
+            } else {
+                config.effectiveActivityName
+            }
             val custom = config.customStatus.trim()
             val text = if (custom.isNotEmpty()) {
-                "\"${config.effectiveActivityName}\" • $custom"
+                "Playing $activeActivity • $custom"
             } else {
-                "Showing \"${config.effectiveActivityName}\""
+                "Playing $activeActivity"
             }
 
             return NotificationCompat.Builder(context, CHANNEL_ID)

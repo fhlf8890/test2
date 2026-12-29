@@ -6,8 +6,10 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -43,9 +45,15 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     onRequestPowerToggle = ::handlePowerToggleRequest,
                     onRequestAddTile = ::requestAddQuickSettingsTile,
+                    onRequestUsageAccess = ::openUsageAccessSettings,
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshUsageAccess()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -75,6 +83,22 @@ class MainActivity : ComponentActivity() {
             }
         }
         viewModel.onTogglePower()
+    }
+
+    private fun openUsageAccessSettings() {
+        val specificIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+        val fallbackIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+        try {
+            startActivity(specificIntent)
+        } catch (_: Exception) {
+            try {
+                startActivity(fallbackIntent)
+            } catch (_: Exception) {
+                viewModel.showFeedback(getString(R.string.game_detect_permission_hint))
+            }
+        }
     }
 
     private fun requestAddQuickSettingsTile() {

@@ -12,6 +12,19 @@ enum class ActivityKind(val discordType: Int, val label: String) {
     }
 }
 
+data class DetectedGame(
+    val packageName: String,
+    val displayName: String,
+    val startedAtEpochMs: Long = System.currentTimeMillis(),
+)
+
+data class LaunchableApp(
+    val packageName: String,
+    val label: String,
+    val isAutoDetectedGame: Boolean,
+    val isCustomEnabled: Boolean,
+)
+
 sealed interface ConnectionState {
     data object Offline : ConnectionState
     data object Connecting : ConnectionState
@@ -42,6 +55,8 @@ data class RpcConfig(
     val activityKind: ActivityKind = ActivityKind.PLAYING,
     val showElapsedTimer: Boolean = true,
     val syncCustomBubble: Boolean = true,
+    val autoDetectGames: Boolean = true,
+    val customGamePackages: Set<String> = emptySet(),
     val presets: List<String> = DEFAULT_PRESETS,
     val hasToken: Boolean = false,
 ) {
@@ -64,6 +79,8 @@ data class RpcRuntimeState(
     val connectionState: ConnectionState = ConnectionState.Offline,
     val isEnabled: Boolean = false,
     val activeSinceEpochMs: Long? = null,
+    val detectedGame: DetectedGame? = null,
+    val hasUsageAccess: Boolean = false,
 ) {
     val isRunningOrConnecting: Boolean
         get() = connectionState is ConnectionState.Live ||

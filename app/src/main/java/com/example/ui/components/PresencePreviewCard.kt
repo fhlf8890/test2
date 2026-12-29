@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.ActivityKind
 import com.example.model.ConnectionState
+import com.example.model.DetectedGame
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.StatusConnectingAmber
 import com.example.ui.theme.StatusLiveGreen
@@ -65,11 +66,14 @@ fun PresencePreviewCard(
     syncCustomBubble: Boolean,
     connectionState: ConnectionState,
     activeSinceEpochMs: Long?,
+    autoDetectGames: Boolean = true,
+    detectedGame: DetectedGame? = null,
     modifier: Modifier = Modifier,
 ) {
     val isLive = connectionState is ConnectionState.Live
     val isConnecting = connectionState is ConnectionState.Connecting ||
         connectionState is ConnectionState.Reconnecting
+    val isAutoGameActive = autoDetectGames && detectedGame != null
 
     val glowColor = when {
         isLive -> StatusLiveGreen.copy(alpha = 0.14f)
@@ -78,9 +82,11 @@ fun PresencePreviewCard(
     }
     val secondaryGlow = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
 
+    val timerOriginMs = if (isAutoGameActive) detectedGame.startedAtEpochMs else activeSinceEpochMs
+
     var nowEpochMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(activeSinceEpochMs, showElapsedTimer, isLive) {
-        if (showElapsedTimer && isLive && activeSinceEpochMs != null) {
+    LaunchedEffect(timerOriginMs, showElapsedTimer, isLive) {
+        if (showElapsedTimer && isLive && timerOriginMs != null) {
             while (true) {
                 nowEpochMs = System.currentTimeMillis()
                 delay(1000L)
@@ -88,16 +94,23 @@ fun PresencePreviewCard(
         }
     }
 
-    val headerText = when (activityKind) {
-        ActivityKind.PLAYING -> stringResource(R.string.preview_header_playing)
-        ActivityKind.LISTENING -> stringResource(R.string.preview_header_listening)
-        ActivityKind.WATCHING -> stringResource(R.string.preview_header_watching)
-        ActivityKind.COMPETING -> stringResource(R.string.preview_header_competing)
+    val headerText = if (isAutoGameActive) {
+        stringResource(R.string.preview_header_playing)
+    } else {
+        when (activityKind) {
+            ActivityKind.PLAYING -> stringResource(R.string.preview_header_playing)
+            ActivityKind.LISTENING -> stringResource(R.string.preview_header_listening)
+            ActivityKind.WATCHING -> stringResource(R.string.preview_header_watching)
+            ActivityKind.COMPETING -> stringResource(R.string.preview_header_competing)
+        }
     }
 
-    val displayName = activityName.trim().ifEmpty { "samsung" }
+    val baseName = activityName.trim().ifEmpty { "samsung" }
+    val displayName = if (isAutoGameActive) detectedGame.displayName else baseName
     val trimmedStatus = customStatus.trim()
-    val trimmedSubline = subline.trim()
+    val trimmedSubline = subline.trim().ifEmpty {
+        if (isAutoGameActive) baseName else ""
+    }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -177,7 +190,9 @@ fun PresencePreviewCard(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                painter = painterResource(R.drawable.ic_tile_rpc),
+                                painter = painterResource(
+                                    if (isAutoGameActive) R.drawable.ic_gamepad else R.drawable.ic_tile_rpc
+                                ),
                                 contentDescription = stringResource(R.string.cd_presence_emblem),
                                 tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.size(34.dp),
@@ -245,8 +260,8 @@ fun PresencePreviewCard(
                         }
 
                         if (showElapsedTimer) {
-                            val elapsedText = if (isLive && activeSinceEpochMs != null) {
-                                formatElapsed((nowEpochMs - activeSinceEpochMs).coerceAtLeast(0L)) + " elapsed"
+                            val elapsedText = if (isLive && timerOriginMs != null) {
+                                formatElapsed((nowEpochMs - timerOriginMs).coerceAtLeast(0L)) + " elapsed"
                             } else {
                                 "00:00 elapsed"
                             }

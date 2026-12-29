@@ -80,6 +80,8 @@ import com.example.model.ActivityKind
 import com.example.model.ConnectionState
 import com.example.model.ErrorKind
 import com.example.model.RpcConfig
+import com.example.ui.components.GameDetectionCard
+import com.example.ui.components.InstalledGamesSheet
 import com.example.ui.components.PresencePreviewCard
 import com.example.ui.components.TokenBottomSheet
 import com.example.ui.theme.JetBrainsMono
@@ -91,6 +93,7 @@ fun SamRpcScreen(
     viewModel: SamRpcViewModel,
     onRequestPowerToggle: () -> Unit,
     onRequestAddTile: () -> Unit,
+    onRequestUsageAccess: () -> Unit,
 ) {
     val runtime by viewModel.runtimeState.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
@@ -138,6 +141,8 @@ fun SamRpcScreen(
                     syncCustomBubble = config.syncCustomBubble,
                     connectionState = runtime.connectionState,
                     activeSinceEpochMs = runtime.activeSinceEpochMs,
+                    autoDetectGames = config.autoDetectGames,
+                    detectedGame = runtime.detectedGame,
                 )
 
                 // Expressive Material You power toggle button card
@@ -145,6 +150,7 @@ fun SamRpcScreen(
                     activityName = ui.draftActivityName.ifBlank { RpcConfig.DEFAULT_ACTIVITY_NAME },
                     hasToken = config.hasToken,
                     connectionState = runtime.connectionState,
+                    detectedGameName = if (config.autoDetectGames) runtime.detectedGame?.displayName else null,
                     onClick = onRequestPowerToggle,
                 )
 
@@ -200,11 +206,24 @@ fun SamRpcScreen(
                     onToggleOptionsExpanded = viewModel::toggleOptionsExpanded,
                 )
 
+                // Automatic foreground game detection card
+                GameDetectionCard(
+                    autoDetectEnabled = config.autoDetectGames,
+                    hasUsageAccess = runtime.hasUsageAccess,
+                    isRpcActive = runtime.isRunningOrConnecting,
+                    defaultActivityName = ui.draftActivityName.ifBlank { RpcConfig.DEFAULT_ACTIVITY_NAME },
+                    detectedGame = runtime.detectedGame,
+                    onToggleAutoDetect = viewModel::onToggleAutoDetectGames,
+                    onGrantAccessClick = onRequestUsageAccess,
+                    onManageGamesClick = viewModel::openGamesSheet,
+                )
+
                 // Quick Settings tile card with live miniature tile preview
                 QuickSettingsCard(
                     isActive = runtime.isRunningOrConnecting,
                     hasToken = config.hasToken,
                     customStatus = config.customStatus,
+                    detectedGameName = if (config.autoDetectGames) runtime.detectedGame?.displayName else null,
                     onAddTileClick = onRequestAddTile,
                 )
 
@@ -224,6 +243,14 @@ fun SamRpcScreen(
             onSaveOnly = { viewModel.saveToken(connectImmediately = false) },
             onClearToken = viewModel::clearToken,
             onDismiss = viewModel::dismissTokenSheet,
+        )
+    }
+
+    if (ui.showGamesSheet) {
+        InstalledGamesSheet(
+            apps = ui.installedApps,
+            onToggleApp = viewModel::toggleCustomGame,
+            onDismiss = viewModel::dismissGamesSheet,
         )
     }
 }
@@ -335,6 +362,7 @@ private fun PowerToggleCard(
     activityName: String,
     hasToken: Boolean,
     connectionState: ConnectionState,
+    detectedGameName: String? = null,
     onClick: () -> Unit,
 ) {
     val isLive = connectionState is ConnectionState.Live
@@ -372,6 +400,7 @@ private fun PowerToggleCard(
     }
 
     val subtitle = when {
+        isLive && detectedGameName != null -> "Playing $detectedGameName · tap to turn off"
         isLive -> connectionState.username?.let { "Connected as $it · tap to turn off" }
             ?: "Broadcasting \"$activityName\" · tap to turn off"
         connectionState is ConnectionState.Reconnecting -> "Attempt ${connectionState.attempt} · tap to cancel"
@@ -816,6 +845,7 @@ private fun QuickSettingsCard(
     isActive: Boolean,
     hasToken: Boolean,
     customStatus: String,
+    detectedGameName: String? = null,
     onAddTileClick: () -> Unit,
 ) {
     val tileBg by animateColorAsState(
@@ -837,6 +867,7 @@ private fun QuickSettingsCard(
 
     val tileSubtitle = when {
         !hasToken -> stringResource(R.string.qs_tile_setup_subtitle)
+        isActive && detectedGameName != null -> detectedGameName
         isActive -> customStatus.trim().ifEmpty { stringResource(R.string.qs_tile_active_subtitle) }
         else -> stringResource(R.string.qs_tile_inactive_subtitle)
     }

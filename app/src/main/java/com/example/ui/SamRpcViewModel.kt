@@ -2,20 +2,27 @@ package com.example.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.example.SamRpcApp
 import com.example.model.ActivityKind
+import com.example.model.LaunchableApp
 import com.example.model.RpcConfig
 import com.example.model.RpcRuntimeState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SamRpcUiState(
     val draftStatus: String = "",
     val draftActivityName: String = RpcConfig.DEFAULT_ACTIVITY_NAME,
     val draftSubline: String = "",
     val showTokenSheet: Boolean = false,
+    val showGamesSheet: Boolean = false,
+    val installedApps: List<LaunchableApp> = emptyList(),
     val showOptionsExpanded: Boolean = false,
     val tokenInput: String = "",
     val tokenInputError: String? = null,
@@ -38,6 +45,10 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
     )
     val uiState: StateFlow<SamRpcUiState> = _uiState.asStateFlow()
 
+    fun refreshUsageAccess() {
+        controller.refreshUsageAccess()
+    }
+
     fun onTogglePower(): Boolean {
         val current = runtimeState.value
         if (current.isRunningOrConnecting) {
@@ -48,9 +59,35 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(showTokenSheet = true, tokenInputError = null) }
             return false
         }
-        // Push latest draft text before going live so the user's message shows immediately
         applyPresenceDrafts(showFeedback = false)
         return controller.startRpc()
+    }
+
+    fun onToggleAutoDetectGames(enabled: Boolean) {
+        controller.updatePresenceConfig(autoDetectGames = enabled)
+    }
+
+    fun openGamesSheet() {
+        _uiState.update { it.copy(showGamesSheet = true) }
+        reloadInstalledApps()
+    }
+
+    fun dismissGamesSheet() {
+        _uiState.update { it.copy(showGamesSheet = false) }
+    }
+
+    fun toggleCustomGame(packageName: String) {
+        controller.toggleCustomGamePackage(packageName)
+        reloadInstalledApps()
+    }
+
+    private fun reloadInstalledApps() {
+        viewModelScope.launch {
+            val apps = withContext(Dispatchers.IO) {
+                controller.listInstalledApps()
+            }
+            _uiState.update { it.copy(installedApps = apps) }
+        }
     }
 
     fun onDraftStatusChange(value: String) {

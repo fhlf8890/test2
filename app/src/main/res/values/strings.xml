@@ -32,7 +32,7 @@
     <string name="save_preset">Save</string>
     <string name="presets_label">Quick presets</string>
     <string name="details_options_title">Presence options</string>
-    <string name="activity_name_label">Activity name</string>
+    <string name="activity_name_label">Default activity name</string>
     <string name="activity_name_default">samsung</string>
     <string name="activity_subline_label">Second line (optional)</string>
     <string name="activity_subline_placeholder">e.g. One UI 8</string>
@@ -74,4 +74,22 @@
     <string name="error_network">Unable to reach Discord Gateway. Check your connection.</string>
     <string name="error_service_timeout">Background time limit reached. Tap to reconnect.</string>
     <string name="notification_permission_hint">Allow notifications so Android keeps the RPC service visible and quick to stop.</string>
+
+    <!-- Auto game detection -->
+    <string name="game_detect_title">Auto-detect games</string>
+    <string name="game_detect_subtitle">Automatically shows the game you open, reverts to "%1$s" when idle</string>
+    <string name="game_detect_grant_button">Grant access</string>
+    <string name="game_detect_permission_hint">Enable Usage Access for SamRPC so it can see which game is open.</string>
+    <string name="game_detect_manage_games">Games list</string>
+    <string name="game_detect_status_playing">Detected: %1$s</string>
+    <string name="game_detect_status_idle">No game open · showing "%1$s"</string>
+    <string name="game_detect_status_waiting">Starts detecting when RPC is on</string>
+    <string name="game_detect_status_off">Disabled</string>
+    <string name="games_sheet_title">Detected games</string>
+    <string name="games_sheet_subtitle">Toggle any app to treat it as a game for auto-detection.</string>
+    <string name="games_sheet_search_placeholder">Search installed apps…</string>
+    <string name="games_sheet_empty">No matching apps found.</string>
+    <string name="games_sheet_auto_badge">Auto</string>
+    <string name="games_sheet_custom_badge">Added</string>
+    <string name="cd_toggle_game_detect">Toggle automatic game detection</string>
 </resources>

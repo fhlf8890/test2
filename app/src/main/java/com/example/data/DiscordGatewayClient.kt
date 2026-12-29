@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.model.ConnectionState
+import com.example.model.DetectedGame
 import com.example.model.ErrorKind
 import com.example.model.RpcConfig
 import kotlinx.coroutines.CoroutineScope
@@ -50,6 +51,9 @@ class DiscordGatewayClient(
     private var currentConfig: RpcConfig = RpcConfig()
 
     @Volatile
+    private var currentDetectedGame: DetectedGame? = null
+
+    @Volatile
     private var currentUsername: String? = null
 
     private var connectedAtEpochMs: Long = 0L
@@ -61,13 +65,14 @@ class DiscordGatewayClient(
     private val awaitingHeartbeatAck = AtomicBoolean(false)
     private val intentionallyStopped = AtomicBoolean(true)
 
-    fun connect(token: String, config: RpcConfig) {
+    fun connect(token: String, config: RpcConfig, detectedGame: DetectedGame? = null) {
         if (scope.coroutineContext[Job]?.isActive != true) {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
         intentionallyStopped.set(false)
         currentToken = token
         currentConfig = config
+        currentDetectedGame = detectedGame
         currentUsername = null
         reconnectAttempt.set(0)
         sessionStartedAtEpochMs.set(System.currentTimeMillis())
@@ -75,11 +80,12 @@ class DiscordGatewayClient(
         openSocket()
     }
 
-    fun updatePresence(config: RpcConfig) {
+    fun updatePresence(config: RpcConfig, detectedGame: DetectedGame? = currentDetectedGame) {
         currentConfig = config
+        currentDetectedGame = detectedGame
         val socket = webSocket ?: return
         if (intentionallyStopped.get()) return
-        val payload = buildPresencePayload(config)
+        val payload = buildPresencePayload(config, detectedGame)
         socket.send(payload.toString())
     }
 
@@ -223,7 +229,7 @@ class DiscordGatewayClient(
                         )
                     )
                     // Send a fresh presence update immediately after READY to ensure visibility
-                    socket.send(buildPresencePayload(currentConfig).toString())
+                    socket.send(buildPresencePayload(currentConfig, currentDetectedGame).toString())
                 }
             }
         }
@@ -265,7 +271,7 @@ class DiscordGatewayClient(
             put("browser", "Discord Android")
             put("device", "Samsung")
         }
-        val presence = buildPresenceData(currentConfig)
+        val presence = buildPresenceData(currentConfig, currentDetectedGame)
         val data = JSONObject().apply {
             put("token", token)
             put("capabilities", 30717)
@@ -280,31 +286,56 @@ class DiscordGatewayClient(
         socket.send(payload.toString())
     }
 
-    private fun buildPresencePayload(config: RpcConfig): JSONObject {
+    private fun buildPresencePayload(
+        config: RpcConfig,
+        detectedGame: DetectedGame?,
+    ): JSONObject {
         return JSONObject().apply {
             put("op", OP_PRESENCE_UPDATE)
-            put("d", buildPresenceData(config))
+            put("d", buildPresenceData(config, detectedGame))
         }
     }
 
-    private fun buildPresenceData(config: RpcConfig): JSONObject {
+    private fun buildPresenceData(
+        config: RpcConfig,
+        detectedGame: DetectedGame?,
+    ): JSONObject {
         val activities = JSONArray()
         val trimmedStatus = config.customStatus.trim()
         val trimmedSubline = config.subline.trim()
+        val isAutoGameActive = config.autoDetectGames && detectedGame != null
 
-        // Main "samsung" activity
+        // When a game is detected, show the game name (type 0 Playing) and keep "samsung" as subline fallback.
+        val activityTitle = if (isAutoGameActive) {
+            detectedGame.displayName
+        } else {
+            config.effectiveActivityName
+        }
+        val activityType = if (isAutoGameActive) {
+            0
+        } else {
+            config.activityKind.discordType
+        }
+        val stateLine = trimmedSubline.ifEmpty {
+            if (isAutoGameActive) config.effectiveActivityName else ""
+        }
+
         val mainActivity = JSONObject().apply {
-            put("name", config.effectiveActivityName)
-            put("type", config.activityKind.discordType)
+            put("name", activityTitle)
+            put("type", activityType)
             if (trimmedStatus.isNotEmpty()) {
                 put("details", trimmedStatus)
             }
-            if (trimmedSubline.isNotEmpty()) {
-                put("state", trimmedSubline)
+            if (stateLine.isNotEmpty()) {
+                put("state", stateLine)
             }
             if (config.showElapsedTimer) {
-                val startMs = sessionStartedAtEpochMs.get().takeIf { it > 0L }
-                    ?: System.currentTimeMillis()
+                val startMs = if (isAutoGameActive) {
+                    detectedGame.startedAtEpochMs
+                } else {
+                    sessionStartedAtEpochMs.get().takeIf { it > 0L }
+                        ?: System.currentTimeMillis()
+                }
                 put("timestamps", JSONObject().put("start", startMs))
             }
         }
