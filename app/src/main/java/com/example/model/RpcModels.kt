@@ -28,7 +28,10 @@ data class LaunchableApp(
 sealed interface ConnectionState {
     data object Offline : ConnectionState
     data object Connecting : ConnectionState
-    data class Reconnecting(val attempt: Int) : ConnectionState
+    data class Reconnecting(
+        val attempt: Int,
+        val reason: String? = null,
+    ) : ConnectionState
     data class Live(
         val username: String?,
         val latencyMs: Long?,

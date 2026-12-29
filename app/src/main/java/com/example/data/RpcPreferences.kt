@@ -45,7 +45,16 @@ class RpcPreferences(context: Context) {
     }
 
     fun saveToken(rawToken: String): Boolean {
-        val cleaned = rawToken.trim().trim('"', '\'')
+        val cleaned = rawToken
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+            .removePrefix("Bearer ")
+            .removePrefix("bearer ")
+            .removePrefix("Bot ")
+            .removePrefix("bot ")
+            .trim()
+            .trim('"', '\'')
         if (cleaned.isEmpty()) return false
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)

@@ -238,7 +238,7 @@ fun TokenBottomSheet(
                         )
                         DiagnosticRow(
                             label = stringResource(R.string.diagnostics_gateway),
-                            value = "gateway.discord.gg (v10)",
+                            value = "gateway.discord.gg (v9)",
                         )
                         DiagnosticRow(
                             label = stringResource(R.string.diagnostics_latency),

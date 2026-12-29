@@ -22,6 +22,7 @@ data class SamRpcUiState(
     val draftSubline: String = "",
     val showTokenSheet: Boolean = false,
     val showGamesSheet: Boolean = false,
+    val showStatusSheet: Boolean = false,
     val installedApps: List<LaunchableApp> = emptyList(),
     val showOptionsExpanded: Boolean = false,
     val tokenInput: String = "",
@@ -76,6 +77,21 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showGamesSheet = false) }
     }
 
+    fun openStatusSheet() {
+        _uiState.update {
+            it.copy(
+                showStatusSheet = true,
+                draftStatus = config.value.customStatus,
+                draftActivityName = config.value.activityName,
+                draftSubline = config.value.subline,
+            )
+        }
+    }
+
+    fun dismissStatusSheet() {
+        _uiState.update { it.copy(showStatusSheet = false) }
+    }
+
     fun toggleCustomGame(packageName: String) {
         controller.toggleCustomGamePackage(packageName)
         reloadInstalledApps()
@@ -115,10 +131,16 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPreset(preset: String) {
-        _uiState.update { it.copy(draftStatus = preset) }
-        controller.updatePresenceConfig(customStatus = preset)
+        val newStatus = if (config.value.customStatus.trim().equals(preset, ignoreCase = true)) {
+            ""
+        } else {
+            preset
+        }
+        _uiState.update { it.copy(draftStatus = newStatus) }
+        controller.updatePresenceConfig(customStatus = newStatus)
         if (runtimeState.value.isRunningOrConnecting) {
-            _uiState.update { it.copy(feedbackMessage = "Switched status to \"$preset\"") }
+            val msg = if (newStatus.isEmpty()) "Custom status cleared" else "Switched to \"$newStatus\""
+            _uiState.update { it.copy(feedbackMessage = msg) }
         }
     }
 
@@ -127,7 +149,7 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
         if (message.isEmpty()) return
         controller.addPreset(message)
         controller.updatePresenceConfig(customStatus = message)
-        _uiState.update { it.copy(feedbackMessage = "Saved \"$message\" to presets") }
+        _uiState.update { it.copy(feedbackMessage = "Saved \"$message\"") }
     }
 
     fun removePreset(preset: String) {
