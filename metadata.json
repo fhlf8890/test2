@@ -1,0 +1,6 @@
+{
+  "name": "SamRPC",
+  "description": "Lightweight Material You Discord Rich Presence app showing \"samsung\" with custom status messages and a Quick Settings tile toggle.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,175 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import com.example.SamRpcApp
+import com.example.model.ActivityKind
+import com.example.model.RpcConfig
+import com.example.model.RpcRuntimeState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+data class SamRpcUiState(
+    val draftStatus: String = "",
+    val draftActivityName: String = RpcConfig.DEFAULT_ACTIVITY_NAME,
+    val draftSubline: String = "",
+    val showTokenSheet: Boolean = false,
+    val showOptionsExpanded: Boolean = false,
+    val tokenInput: String = "",
+    val tokenInputError: String? = null,
+    val feedbackMessage: String? = null,
+)
+
+class SamRpcViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val controller = (application as SamRpcApp).rpcController
+
+    val runtimeState: StateFlow<RpcRuntimeState> = controller.runtimeState
+    val config: StateFlow<RpcConfig> = controller.config
+
+    private val _uiState = MutableStateFlow(
+        SamRpcUiState(
+            draftStatus = controller.config.value.customStatus,
+            draftActivityName = controller.config.value.activityName,
+            draftSubline = controller.config.value.subline,
+        )
+    )
+    val uiState: StateFlow<SamRpcUiState> = _uiState.asStateFlow()
+
+    fun onTogglePower(): Boolean {
+        val current = runtimeState.value
+        if (current.isRunningOrConnecting) {
+            controller.stopRpc()
+            return true
+        }
+        if (!config.value.hasToken) {
+            _uiState.update { it.copy(showTokenSheet = true, tokenInputError = null) }
+            return false
+        }
+        // Push latest draft text before going live so the user's message shows immediately
+        applyPresenceDrafts(showFeedback = false)
+        return controller.startRpc()
+    }
+
+    fun onDraftStatusChange(value: String) {
+        _uiState.update { it.copy(draftStatus = value.take(RpcConfig.MAX_STATUS_LENGTH)) }
+    }
+
+    fun onDraftActivityNameChange(value: String) {
+        _uiState.update { it.copy(draftActivityName = value.take(64)) }
+    }
+
+    fun onDraftSublineChange(value: String) {
+        _uiState.update { it.copy(draftSubline = value.take(RpcConfig.MAX_STATUS_LENGTH)) }
+    }
+
+    fun applyPresenceDrafts(showFeedback: Boolean = true) {
+        val draft = _uiState.value
+        controller.updatePresenceConfig(
+            activityName = draft.draftActivityName.ifBlank { RpcConfig.DEFAULT_ACTIVITY_NAME },
+            customStatus = draft.draftStatus,
+            subline = draft.draftSubline,
+        )
+        if (showFeedback && runtimeState.value.isRunningOrConnecting) {
+            _uiState.update { it.copy(feedbackMessage = "Status updated live") }
+        }
+    }
+
+    fun selectPreset(preset: String) {
+        _uiState.update { it.copy(draftStatus = preset) }
+        controller.updatePresenceConfig(customStatus = preset)
+        if (runtimeState.value.isRunningOrConnecting) {
+            _uiState.update { it.copy(feedbackMessage = "Switched status to \"$preset\"") }
+        }
+    }
+
+    fun saveCurrentAsPreset() {
+        val message = _uiState.value.draftStatus.trim()
+        if (message.isEmpty()) return
+        controller.addPreset(message)
+        controller.updatePresenceConfig(customStatus = message)
+        _uiState.update { it.copy(feedbackMessage = "Saved \"$message\" to presets") }
+    }
+
+    fun removePreset(preset: String) {
+        controller.removePreset(preset)
+    }
+
+    fun selectActivityKind(kind: ActivityKind) {
+        controller.updatePresenceConfig(activityKind = kind)
+    }
+
+    fun toggleElapsedTimer() {
+        controller.updatePresenceConfig(showElapsedTimer = !config.value.showElapsedTimer)
+    }
+
+    fun toggleCustomBubble() {
+        controller.updatePresenceConfig(syncCustomBubble = !config.value.syncCustomBubble)
+    }
+
+    fun toggleOptionsExpanded() {
+        _uiState.update { it.copy(showOptionsExpanded = !it.showOptionsExpanded) }
+    }
+
+    fun openTokenSheet() {
+        _uiState.update { it.copy(showTokenSheet = true, tokenInputError = null) }
+    }
+
+    fun dismissTokenSheet() {
+        _uiState.update { it.copy(showTokenSheet = false, tokenInput = "", tokenInputError = null) }
+    }
+
+    fun onTokenInputChange(value: String) {
+        _uiState.update { it.copy(tokenInput = value, tokenInputError = null) }
+    }
+
+    fun saveToken(connectImmediately: Boolean) {
+        val raw = _uiState.value.tokenInput.trim()
+        if (raw.isEmpty()) {
+            _uiState.update { it.copy(tokenInputError = "Please enter a Discord token first.") }
+            return
+        }
+        val ok = controller.saveToken(raw)
+        if (!ok) {
+            _uiState.update { it.copy(tokenInputError = "Could not encrypt token on this device.") }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                showTokenSheet = false,
+                tokenInput = "",
+                tokenInputError = null,
+                feedbackMessage = if (connectImmediately) null else "Token saved securely",
+            )
+        }
+        if (connectImmediately) {
+            applyPresenceDrafts(showFeedback = false)
+            controller.startRpc()
+        }
+    }
+
+    fun clearToken() {
+        controller.clearToken()
+        _uiState.update {
+            it.copy(
+                tokenInput = "",
+                tokenInputError = null,
+                feedbackMessage = "Token removed from device",
+            )
+        }
+    }
+
+    fun dismissError() {
+        controller.dismissError()
+    }
+
+    fun showFeedback(message: String) {
+        _uiState.update { it.copy(feedbackMessage = message) }
+    }
+
+    fun consumeFeedback() {
+        _uiState.update { it.copy(feedbackMessage = null) }
+    }
+}
