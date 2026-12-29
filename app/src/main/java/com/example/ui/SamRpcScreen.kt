@@ -71,6 +71,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.ConnectionState
 import com.example.model.ErrorKind
+import com.example.model.LaunchableApp
+import com.example.ui.components.AppIconBadge
 import com.example.ui.components.InstalledGamesSheet
 import com.example.ui.components.StatusEditorSheet
 import com.example.ui.components.TokenBottomSheet
@@ -113,8 +115,13 @@ fun SamRpcScreen(
         viewModel.consumeFeedback()
     }
 
-    val activeGameName = if (config.autoDetectGames) runtime.detectedGame?.displayName else null
-    val activeTitle = activeGameName ?: config.effectiveActivityName
+    val activeGame = runtime.detectedGame?.takeIf {
+        it.isManualFake || config.autoDetectGames
+    }
+    val activeTitle = activeGame?.displayName ?: config.effectiveActivityName
+    val installedGames = remember(ui.installedApps) {
+        ui.installedApps.filter { it.isAutoDetectedGame || it.isCustomEnabled }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -130,13 +137,14 @@ fun SamRpcScreen(
                 title = activeTitle,
                 customStatus = config.customStatus,
                 connectionState = runtime.connectionState,
-                activeSinceEpochMs = if (config.autoDetectGames && runtime.detectedGame != null) {
-                    runtime.detectedGame?.startedAtEpochMs
+                activeSinceEpochMs = if (activeGame != null) {
+                    activeGame.startedAtEpochMs
                 } else {
                     runtime.activeSinceEpochMs
                 },
                 showElapsedTimer = config.showElapsedTimer,
-                isGameDetected = activeGameName != null,
+                activeGamePackage = activeGame?.packageName,
+                isManualFake = activeGame?.isManualFake == true,
                 hasToken = config.hasToken,
                 onPowerClick = onRequestPowerToggle,
                 onBarClick = viewModel::openStatusSheet,
@@ -202,11 +210,17 @@ fun SamRpcScreen(
                     }
                     is ConnectionState.Live -> {
                         val ping = state.latencyMs?.let { " · ${it}ms" } ?: ""
-                        if (activeGameName != null) "Playing $activeGameName$ping"
-                        else "Showing \"${config.effectiveActivityName}\"$ping"
+                        if (activeGame != null) {
+                            val modeTag = if (activeGame.isManualFake) "Fake playing" else "Playing"
+                            "$modeTag ${activeGame.displayName}$ping"
+                        } else {
+                            "Showing \"${config.effectiveActivityName}\"$ping"
+                        }
                     }
                     is ConnectionState.Connecting -> "Connecting to Discord Gateway…"
-                    ConnectionState.Offline -> null
+                    ConnectionState.Offline -> if (activeGame?.isManualFake == true) {
+                        "Fake game ready: ${activeGame.displayName}"
+                    } else null
                 }
 
                 AnimatedVisibility(
@@ -234,29 +248,18 @@ fun SamRpcScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (runtime.connectionState is ConnectionState.Error) {
+                            if (runtime.connectionState is ConnectionState.Error ||
+                                runtime.connectionState is ConnectionState.Reconnecting
+                            ) {
                                 Text(
-                                    text = if ((runtime.connectionState as ConnectionState.Error).kind == ErrorKind.AUTH_FAILED ||
-                                        (runtime.connectionState as ConnectionState.Error).kind == ErrorKind.TOKEN_MISSING
-                                    ) {
-                                        "Fix token"
-                                    } else {
-                                        "Retry"
-                                    },
+                                    text = "View log",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.SemiBold,
                                     ),
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            val kind = (runtime.connectionState as ConnectionState.Error).kind
-                                            if (kind == ErrorKind.AUTH_FAILED || kind == ErrorKind.TOKEN_MISSING) {
-                                                viewModel.openTokenSheet()
-                                            } else {
-                                                onRequestPowerToggle()
-                                            }
-                                        }
+                                        .clickable { viewModel.openTokenSheet() }
                                         .padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
                             }
@@ -328,6 +331,58 @@ fun SamRpcScreen(
                 }
 
                 Spacer(modifier = Modifier.height(26.dp))
+
+                // Installed Games section with real icons for 1-tap fake RPC
+                if (installedGames.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Installed games",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        if (config.hasPinnedGame) {
+                            Text(
+                                text = "Use ${config.effectiveActivityName}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { viewModel.clearPinnedGame() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        installedGames.take(6).chunked(2).forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                pair.forEach { game ->
+                                    val isPinned = config.pinnedGamePackage == game.packageName
+                                    InstalledGameTile(
+                                        app = game,
+                                        selected = isPinned,
+                                        onClick = { viewModel.togglePinnedGame(game) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(26.dp))
+                }
 
                 // Section header matching "Quick play"
                 Text(
@@ -426,6 +481,7 @@ fun SamRpcScreen(
             tokenInputError = ui.tokenInputError,
             hasSavedToken = config.hasToken,
             connectionState = runtime.connectionState,
+            connectionLogs = runtime.connectionLogs,
             onTokenInputChange = viewModel::onTokenInputChange,
             onSaveAndConnect = { viewModel.saveToken(connectImmediately = true) },
             onSaveOnly = { viewModel.saveToken(connectImmediately = false) },
@@ -437,7 +493,9 @@ fun SamRpcScreen(
     if (ui.showGamesSheet) {
         InstalledGamesSheet(
             apps = ui.installedApps,
-            onToggleApp = viewModel::toggleCustomGame,
+            pinnedGamePackage = config.pinnedGamePackage,
+            onSelectFakeGame = viewModel::togglePinnedGame,
+            onToggleCustomAuto = viewModel::toggleCustomGame,
             onDismiss = viewModel::dismissGamesSheet,
         )
     }
@@ -629,13 +687,76 @@ private fun QuickStatusTile(
 }
 
 @Composable
+private fun InstalledGameTile(
+    app: LaunchableApp,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) {
+            StatusLiveGreen.copy(alpha = 0.22f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        label = "game_tile_bg",
+    )
+
+    Surface(
+        modifier = modifier
+            .height(60.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = bgColor,
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+            ) {
+                AppIconBadge(
+                    packageName = app.packageName,
+                    contentDescription = app.label,
+                    size = 40.dp,
+                    cornerRadius = 10.dp,
+                )
+
+                Text(
+                    text = app.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(StatusLiveGreen),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun FloatingRpcBar(
     title: String,
     customStatus: String,
     connectionState: ConnectionState,
     activeSinceEpochMs: Long?,
     showElapsedTimer: Boolean,
-    isGameDetected: Boolean,
+    activeGamePackage: String?,
+    isManualFake: Boolean,
     hasToken: Boolean,
     onPowerClick: () -> Unit,
     onBarClick: () -> Unit,
@@ -685,7 +806,9 @@ private fun FloatingRpcBar(
                 null
             }
             val msg = customStatus.trim()
+            val modePrefix = if (isManualFake) "Fake" else null
             listOfNotNull(
+                modePrefix,
                 msg.ifEmpty { null },
                 timerPart ?: "Live",
             ).joinToString(" · ")
@@ -694,6 +817,7 @@ private fun FloatingRpcBar(
         isBusy -> "Connecting…"
         connectionState is ConnectionState.Error -> "Tap power to retry"
         !hasToken -> "Add token to start"
+        isManualFake -> "Fake RPC ready · tap power"
         customStatus.isNotBlank() -> customStatus.trim()
         else -> "Offline"
     }
@@ -725,25 +849,16 @@ private fun FloatingRpcBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (isLive) StatusLiveGreen.copy(alpha = 0.2f)
-                                else MaterialTheme.colorScheme.primaryContainer
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            painter = painterResource(
-                                if (isGameDetected) R.drawable.ic_gamepad else R.drawable.ic_tile_rpc
-                            ),
-                            contentDescription = stringResource(R.string.cd_presence_emblem),
-                            tint = if (isLive) StatusLiveGreen else MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
+                    AppIconBadge(
+                        packageName = activeGamePackage,
+                        contentDescription = stringResource(R.string.cd_presence_emblem),
+                        size = 44.dp,
+                        cornerRadius = 12.dp,
+                        fallbackIconRes = R.drawable.ic_tile_rpc,
+                        fallbackContainerColor = if (isLive) StatusLiveGreen.copy(alpha = 0.2f)
+                        else MaterialTheme.colorScheme.primaryContainer,
+                        fallbackTint = if (isLive) StatusLiveGreen else MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
 
                     Column(
                         modifier = Modifier.weight(1f),

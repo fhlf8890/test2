@@ -116,6 +116,18 @@ class RpcPreferences(context: Context) {
         _config.value = readConfig()
     }
 
+    fun setPinnedGame(packageName: String?, displayName: String?) {
+        val editor = prefs.edit()
+        if (packageName.isNullOrBlank() || displayName.isNullOrBlank()) {
+            editor.remove(KEY_PINNED_GAME_PKG).remove(KEY_PINNED_GAME_NAME)
+        } else {
+            editor.putString(KEY_PINNED_GAME_PKG, packageName)
+                .putString(KEY_PINNED_GAME_NAME, displayName)
+        }
+        editor.apply()
+        _config.value = readConfig()
+    }
+
     fun addPreset(message: String) {
         val trimmed = message.trim().take(RpcConfig.MAX_STATUS_LENGTH)
         if (trimmed.isEmpty()) return
@@ -159,6 +171,8 @@ class RpcPreferences(context: Context) {
             syncCustomBubble = prefs.getBoolean(KEY_SYNC_BUBBLE, true),
             autoDetectGames = prefs.getBoolean(KEY_AUTO_DETECT_GAMES, true),
             customGamePackages = customGames,
+            pinnedGamePackage = prefs.getString(KEY_PINNED_GAME_PKG, null),
+            pinnedGameName = prefs.getString(KEY_PINNED_GAME_NAME, null),
             presets = presets,
             hasToken = hasToken,
         )
@@ -213,6 +227,8 @@ class RpcPreferences(context: Context) {
         private const val KEY_SYNC_BUBBLE = "sync_custom_bubble"
         private const val KEY_AUTO_DETECT_GAMES = "auto_detect_games"
         private const val KEY_CUSTOM_GAME_PACKAGES = "custom_game_packages"
+        private const val KEY_PINNED_GAME_PKG = "pinned_game_pkg"
+        private const val KEY_PINNED_GAME_NAME = "pinned_game_name"
         private const val KEY_PRESETS = "status_presets"
     }
 }

@@ -46,8 +46,13 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
     )
     val uiState: StateFlow<SamRpcUiState> = _uiState.asStateFlow()
 
+    init {
+        reloadInstalledApps()
+    }
+
     fun refreshUsageAccess() {
         controller.refreshUsageAccess()
+        reloadInstalledApps()
     }
 
     fun onTogglePower(): Boolean {
@@ -95,6 +100,24 @@ class SamRpcViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleCustomGame(packageName: String) {
         controller.toggleCustomGamePackage(packageName)
         reloadInstalledApps()
+    }
+
+    fun togglePinnedGame(app: LaunchableApp) {
+        val wasPinned = config.value.pinnedGamePackage == app.packageName
+        controller.togglePinnedGame(app.packageName, app.label)
+        val msg = if (wasPinned) {
+            "Switched back to ${config.value.effectiveActivityName}"
+        } else {
+            "Fake playing ${app.label}"
+        }
+        _uiState.update { it.copy(feedbackMessage = msg) }
+    }
+
+    fun clearPinnedGame() {
+        controller.clearPinnedGame()
+        _uiState.update {
+            it.copy(feedbackMessage = "Switched back to ${config.value.effectiveActivityName}")
+        }
     }
 
     private fun reloadInstalledApps() {

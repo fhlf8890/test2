@@ -164,11 +164,7 @@ class SamsungRpcService : Service() {
                 else -> context.getString(R.string.notification_title_connecting)
             }
 
-            val activeActivity = if (config.autoDetectGames && detectedGame != null) {
-                detectedGame.displayName
-            } else {
-                config.effectiveActivityName
-            }
+            val activeActivity = detectedGame?.displayName ?: config.effectiveActivityName
             val custom = config.customStatus.trim()
             val text = if (custom.isNotEmpty()) {
                 "Playing $activeActivity • $custom"

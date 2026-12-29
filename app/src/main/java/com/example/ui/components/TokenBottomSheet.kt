@@ -61,6 +61,7 @@ fun TokenBottomSheet(
     tokenInputError: String?,
     hasSavedToken: Boolean,
     connectionState: ConnectionState,
+    connectionLogs: List<String> = emptyList(),
     onTokenInputChange: (String) -> Unit,
     onSaveAndConnect: () -> Unit,
     onSaveOnly: () -> Unit,
@@ -244,6 +245,34 @@ fun TokenBottomSheet(
                             label = stringResource(R.string.diagnostics_latency),
                             value = connectionState.latencyMs?.let { "$it ms" } ?: "Measuring…",
                         )
+                    }
+                }
+            }
+
+            if (connectionLogs.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "Connection log",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        connectionLogs.takeLast(8).forEach { line ->
+                            Text(
+                                text = line,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                            )
+                        }
                     }
                 }
             }

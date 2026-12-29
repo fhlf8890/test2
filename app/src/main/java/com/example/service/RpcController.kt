@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
+import com.example.data.DiscordGameCatalog
 import com.example.data.DiscordGatewayClient
 import com.example.data.GameDetector
 import com.example.data.RpcPreferences
@@ -23,8 +24,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Single lightweight process-wide coordinator shared by MainActivity,
@@ -35,66 +40,88 @@ class RpcController(context: Context) {
     private val appContext = context.applicationContext
     val preferences = RpcPreferences(appContext)
     val gameDetector = GameDetector(appContext)
+    private val gameCatalog = DiscordGameCatalog(appContext)
 
     private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var gamePollingJob: Job? = null
+    private var catalogLookupJob: Job? = null
+    private var serviceFallbackJob: Job? = null
+
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val _runtimeState = MutableStateFlow(
-        RpcRuntimeState(hasUsageAccess = gameDetector.hasUsageAccess())
+        RpcRuntimeState(
+            hasUsageAccess = gameDetector.hasUsageAccess(),
+            detectedGame = buildInitialPinnedGame(preferences.config.value),
+        )
     )
     val runtimeState: StateFlow<RpcRuntimeState> = _runtimeState.asStateFlow()
 
     val config: StateFlow<RpcConfig> = preferences.config
 
-    private val gatewayClient = DiscordGatewayClient { connectionState ->
-        val current = _runtimeState.value
-        val activeSince = when (connectionState) {
-            is ConnectionState.Live -> current.activeSinceEpochMs ?: connectionState.connectedAtEpochMs
-            is ConnectionState.Connecting -> current.activeSinceEpochMs ?: System.currentTimeMillis()
-            is ConnectionState.Reconnecting -> current.activeSinceEpochMs
-            ConnectionState.Offline, is ConnectionState.Error -> null
-        }
-        val enabled = connectionState is ConnectionState.Live ||
-            connectionState is ConnectionState.Connecting ||
-            connectionState is ConnectionState.Reconnecting
+    private val gatewayClient = DiscordGatewayClient(
+        onStateChange = { connectionState ->
+            val current = _runtimeState.value
+            val activeSince = when (connectionState) {
+                is ConnectionState.Live -> current.activeSinceEpochMs ?: connectionState.connectedAtEpochMs
+                is ConnectionState.Connecting -> current.activeSinceEpochMs ?: System.currentTimeMillis()
+                is ConnectionState.Reconnecting -> current.activeSinceEpochMs
+                ConnectionState.Offline, is ConnectionState.Error -> null
+            }
+            val enabled = connectionState is ConnectionState.Live ||
+                connectionState is ConnectionState.Connecting ||
+                connectionState is ConnectionState.Reconnecting
 
-        val detected = if (enabled) current.detectedGame else null
+            // Keep pinned fake game visible even while offline!
+            val effectiveGame = when {
+                config.value.hasPinnedGame -> current.detectedGame ?: buildInitialPinnedGame(config.value)
+                enabled -> current.detectedGame
+                else -> null
+            }
 
-        _runtimeState.value = current.copy(
-            connectionState = connectionState,
-            isEnabled = enabled,
-            activeSinceEpochMs = activeSince,
-            detectedGame = detected,
-            hasUsageAccess = gameDetector.hasUsageAccess(),
-        )
+            _runtimeState.value = current.copy(
+                connectionState = connectionState,
+                isEnabled = enabled,
+                activeSinceEpochMs = activeSince,
+                detectedGame = effectiveGame,
+                hasUsageAccess = gameDetector.hasUsageAccess(),
+            )
 
-        if (enabled && config.value.autoDetectGames) {
-            startGamePollingIfNeeded()
-        } else {
-            stopGamePolling()
-        }
+            if (enabled && config.value.autoDetectGames && !config.value.hasPinnedGame) {
+                startGamePollingIfNeeded()
+            } else {
+                stopGamePolling()
+            }
 
-        syncQuickSettingsTile()
-        SamsungRpcService.refreshNotificationIfRunning(
-            appContext,
-            connectionState,
-            config.value,
-            detected,
-        )
-    }
+            syncQuickSettingsTile()
+            SamsungRpcService.refreshNotificationIfRunning(
+                appContext,
+                connectionState,
+                config.value,
+                effectiveGame,
+            )
+        },
+        onLog = ::appendLog,
+    )
 
     fun startRpc(): Boolean {
         val token = preferences.getToken()
         if (token.isNullOrBlank()) {
+            if (preferences.config.value.hasToken) {
+                // Corrupt/invalidated Keystore entry — clear cleanly so user can re-save
+                preferences.clearToken()
+                appendLog("Saved token could not be decrypted; please paste again")
+            }
             _runtimeState.value = _runtimeState.value.copy(
                 connectionState = ConnectionState.Error(ErrorKind.TOKEN_MISSING),
                 isEnabled = false,
                 activeSinceEpochMs = null,
-                detectedGame = null,
             )
             syncQuickSettingsTile()
             return false
         }
+
+        appendLog("Starting RPC service…")
         val hasUsage = gameDetector.hasUsageAccess()
         _runtimeState.value = _runtimeState.value.copy(
             connectionState = ConnectionState.Connecting,
@@ -103,26 +130,43 @@ class RpcController(context: Context) {
             hasUsageAccess = hasUsage,
         )
         syncQuickSettingsTile()
+
+        // Guard against aggressive ROMs (e.g., HyperOS/MIUI) delaying/blocking FGS start
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = controllerScope.launch {
+            delay(1800L)
+            if (!SamsungRpcService.isServiceRunning &&
+                _runtimeState.value.connectionState is ConnectionState.Connecting
+            ) {
+                appendLog("Service delayed — connecting directly")
+                connectGatewayInternal()
+            }
+        }
+
         val intent = Intent(appContext, SamsungRpcService::class.java).apply {
             action = SamsungRpcService.ACTION_START
         }
         return try {
             ContextCompat.startForegroundService(appContext, intent)
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            appendLog("Service start fallback: ${e.javaClass.simpleName}")
+            serviceFallbackJob?.cancel()
             connectGatewayInternal()
             true
         }
     }
 
     fun stopRpc() {
+        serviceFallbackJob?.cancel()
         stopGamePolling()
         gatewayClient.disconnect()
+        val pinned = buildInitialPinnedGame(config.value)
         _runtimeState.value = _runtimeState.value.copy(
             connectionState = ConnectionState.Offline,
             isEnabled = false,
             activeSinceEpochMs = null,
-            detectedGame = null,
+            detectedGame = pinned,
             hasUsageAccess = gameDetector.hasUsageAccess(),
         )
         syncQuickSettingsTile()
@@ -142,16 +186,64 @@ class RpcController(context: Context) {
         }
     }
 
+    /**
+     * Manually pin or unpin an installed game so Discord displays it as Playing
+     * even when the game is NOT open ("fake playing").
+     */
+    fun togglePinnedGame(packageName: String, displayName: String) {
+        val currentCfg = config.value
+        if (currentCfg.pinnedGamePackage == packageName) {
+            preferences.setPinnedGame(null, null)
+            appendLog("Cleared pinned game")
+            val fallback = if (_runtimeState.value.isRunningOrConnecting && currentCfg.autoDetectGames) {
+                detectForegroundGameNow()
+            } else {
+                null
+            }
+            applyActiveGame(fallback)
+            if (_runtimeState.value.isRunningOrConnecting && currentCfg.autoDetectGames) {
+                startGamePollingIfNeeded()
+            }
+        } else {
+            preferences.setPinnedGame(packageName, displayName)
+            stopGamePolling()
+            val fakeGame = DetectedGame(
+                packageName = packageName,
+                displayName = displayName,
+                startedAtEpochMs = System.currentTimeMillis(),
+                isManualFake = true,
+            )
+            appendLog("Pinned game (fake RPC): $displayName")
+            applyActiveGame(fakeGame)
+            resolveDiscordIconIdAsync(fakeGame)
+        }
+    }
+
+    fun clearPinnedGame() {
+        if (!config.value.hasPinnedGame) return
+        preferences.setPinnedGame(null, null)
+        appendLog("Cleared pinned game")
+        val fallback = if (_runtimeState.value.isRunningOrConnecting && config.value.autoDetectGames) {
+            detectForegroundGameNow()
+        } else {
+            null
+        }
+        applyActiveGame(fallback)
+        if (_runtimeState.value.isRunningOrConnecting && config.value.autoDetectGames) {
+            startGamePollingIfNeeded()
+        }
+    }
+
     fun refreshUsageAccess() {
         val granted = gameDetector.hasUsageAccess()
         val current = _runtimeState.value
         _runtimeState.value = current.copy(hasUsageAccess = granted)
-        if (granted && current.isRunningOrConnecting && config.value.autoDetectGames) {
+        if (granted && current.isRunningOrConnecting && config.value.autoDetectGames && !config.value.hasPinnedGame) {
             startGamePollingIfNeeded()
-        } else if (!granted) {
+        } else if (!granted && !config.value.hasPinnedGame) {
             stopGamePolling()
             if (current.detectedGame != null) {
-                updateDetectedGame(null)
+                applyActiveGame(null)
             }
         }
     }
@@ -162,7 +254,10 @@ class RpcController(context: Context) {
 
     fun toggleCustomGamePackage(packageName: String) {
         preferences.toggleCustomGamePackage(packageName)
-        if (_runtimeState.value.isRunningOrConnecting && config.value.autoDetectGames) {
+        if (_runtimeState.value.isRunningOrConnecting &&
+            config.value.autoDetectGames &&
+            !config.value.hasPinnedGame
+        ) {
             controllerScope.launch { pollForegroundGameOnce() }
         }
     }
@@ -176,8 +271,11 @@ class RpcController(context: Context) {
 
     fun saveToken(rawToken: String): Boolean {
         val saved = preferences.saveToken(rawToken)
-        if (saved && _runtimeState.value.connectionState is ConnectionState.Error) {
-            _runtimeState.value = _runtimeState.value.copy(connectionState = ConnectionState.Offline)
+        if (saved) {
+            appendLog("Token saved securely")
+            if (_runtimeState.value.connectionState is ConnectionState.Error) {
+                _runtimeState.value = _runtimeState.value.copy(connectionState = ConnectionState.Offline)
+            }
         }
         syncQuickSettingsTile()
         return saved
@@ -188,6 +286,7 @@ class RpcController(context: Context) {
             stopRpc()
         }
         preferences.clearToken()
+        appendLog("Token removed")
         syncQuickSettingsTile()
     }
 
@@ -210,17 +309,17 @@ class RpcController(context: Context) {
             autoDetectGames = autoDetectGames,
         )
         val updated = preferences.config.value
-        val activeGame = if (updated.autoDetectGames) {
-            _runtimeState.value.detectedGame
-        } else {
-            null
+        val activeGame = when {
+            updated.hasPinnedGame -> _runtimeState.value.detectedGame ?: buildInitialPinnedGame(updated)
+            updated.autoDetectGames -> _runtimeState.value.detectedGame
+            else -> null
         }
-        if (!updated.autoDetectGames && _runtimeState.value.detectedGame != null) {
+        if (!updated.autoDetectGames && !updated.hasPinnedGame && _runtimeState.value.detectedGame != null) {
             _runtimeState.value = _runtimeState.value.copy(detectedGame = null)
         }
 
         if (_runtimeState.value.isRunningOrConnecting) {
-            if (updated.autoDetectGames) {
+            if (updated.autoDetectGames && !updated.hasPinnedGame) {
                 startGamePollingIfNeeded()
             } else {
                 stopGamePolling()
@@ -245,59 +344,105 @@ class RpcController(context: Context) {
     }
 
     internal fun connectGatewayInternal() {
+        serviceFallbackJob?.cancel()
         val token = preferences.getToken()
         if (token.isNullOrBlank()) {
             _runtimeState.value = _runtimeState.value.copy(
                 connectionState = ConnectionState.Error(ErrorKind.TOKEN_MISSING),
                 isEnabled = false,
                 activeSinceEpochMs = null,
-                detectedGame = null,
             )
             syncQuickSettingsTile()
             return
         }
-        val initialGame = if (config.value.autoDetectGames && gameDetector.hasUsageAccess()) {
-            when (val res = gameDetector.checkForegroundGame(config.value.customGamePackages)) {
-                is GameDetector.ForegroundResult.Playing -> res.game
-                else -> null
-            }
-        } else {
-            null
+        val cfg = preferences.config.value
+        val initialGame = when {
+            cfg.hasPinnedGame -> buildInitialPinnedGame(cfg)
+            cfg.autoDetectGames && gameDetector.hasUsageAccess() -> detectForegroundGameNow()
+            else -> null
         }
         _runtimeState.value = _runtimeState.value.copy(
             detectedGame = initialGame,
             hasUsageAccess = gameDetector.hasUsageAccess(),
         )
-        gatewayClient.connect(token, preferences.config.value, initialGame)
-        if (config.value.autoDetectGames) {
+        gatewayClient.connect(token, cfg, initialGame)
+        if (initialGame != null) {
+            resolveDiscordIconIdAsync(initialGame)
+        }
+        if (cfg.autoDetectGames && !cfg.hasPinnedGame) {
             startGamePollingIfNeeded()
         }
     }
 
     internal fun disconnectGatewayInternal() {
+        serviceFallbackJob?.cancel()
         stopGamePolling()
         gatewayClient.disconnect()
     }
 
     internal fun handleServiceTimeout() {
+        serviceFallbackJob?.cancel()
         stopGamePolling()
         gatewayClient.disconnect()
         _runtimeState.value = _runtimeState.value.copy(
             connectionState = ConnectionState.Error(ErrorKind.SERVICE_TIMEOUT),
             isEnabled = false,
             activeSinceEpochMs = null,
-            detectedGame = null,
+            detectedGame = buildInitialPinnedGame(config.value),
         )
         syncQuickSettingsTile()
     }
 
+    private fun resolveDiscordIconIdAsync(game: DetectedGame) {
+        catalogLookupJob?.cancel()
+        catalogLookupJob = controllerScope.launch {
+            val match = gameCatalog.findApplicationId(game.displayName)
+            val currentGame = _runtimeState.value.detectedGame
+            if (match != null && currentGame?.packageName == game.packageName) {
+                val enriched = currentGame.copy(
+                    discordApplicationId = match.id,
+                    displayName = currentGame.displayName,
+                )
+                appendLog("Matched Discord icon ID for ${game.displayName}")
+                _runtimeState.value = _runtimeState.value.copy(detectedGame = enriched)
+                if (_runtimeState.value.isRunningOrConnecting) {
+                    gatewayClient.updatePresence(config.value, enriched)
+                }
+            }
+        }
+    }
+
+    private fun detectForegroundGameNow(): DetectedGame? {
+        return when (val res = gameDetector.checkForegroundGame(config.value.customGamePackages)) {
+            is GameDetector.ForegroundResult.Playing -> res.game
+            else -> null
+        }
+    }
+
+    private fun buildInitialPinnedGame(cfg: RpcConfig): DetectedGame? {
+        val pkg = cfg.pinnedGamePackage
+        val name = cfg.pinnedGameName
+        return if (!pkg.isNullOrBlank() && !name.isNullOrBlank()) {
+            DetectedGame(
+                packageName = pkg,
+                displayName = name,
+                startedAtEpochMs = System.currentTimeMillis(),
+                isManualFake = true,
+            )
+        } else {
+            null
+        }
+    }
+
     private fun startGamePollingIfNeeded() {
         if (gamePollingJob?.isActive == true) return
-        if (!config.value.autoDetectGames) return
+        if (!config.value.autoDetectGames || config.value.hasPinnedGame) return
         if (!gameDetector.hasUsageAccess()) return
 
         gamePollingJob = controllerScope.launch {
-            while (isActive && _runtimeState.value.isRunningOrConnecting && config.value.autoDetectGames) {
+            while (isActive && _runtimeState.value.isRunningOrConnecting &&
+                config.value.autoDetectGames && !config.value.hasPinnedGame
+            ) {
                 pollForegroundGameOnce()
                 delay(POLL_INTERVAL_MS)
             }
@@ -310,36 +455,37 @@ class RpcController(context: Context) {
     }
 
     private fun pollForegroundGameOnce() {
+        if (config.value.hasPinnedGame) return
         val result = gameDetector.checkForegroundGame(config.value.customGamePackages)
         when (result) {
             GameDetector.ForegroundResult.NoPermission -> {
                 _runtimeState.value = _runtimeState.value.copy(hasUsageAccess = false)
                 if (_runtimeState.value.detectedGame != null) {
-                    updateDetectedGame(null)
+                    applyActiveGame(null)
                 }
                 stopGamePolling()
             }
 
-            GameDetector.ForegroundResult.KeepPrevious -> {
-                // Keep showing the active game while pulling down notification shade, etc.
-            }
+            GameDetector.ForegroundResult.KeepPrevious -> Unit
 
             GameDetector.ForegroundResult.NoGame -> {
                 if (_runtimeState.value.detectedGame != null) {
-                    updateDetectedGame(null)
+                    applyActiveGame(null)
                 }
             }
 
             is GameDetector.ForegroundResult.Playing -> {
                 val previous = _runtimeState.value.detectedGame
                 if (previous?.packageName != result.game.packageName) {
-                    updateDetectedGame(result.game)
+                    appendLog("Detected game: ${result.game.displayName}")
+                    applyActiveGame(result.game)
+                    resolveDiscordIconIdAsync(result.game)
                 }
             }
         }
     }
 
-    private fun updateDetectedGame(game: DetectedGame?) {
+    private fun applyActiveGame(game: DetectedGame?) {
         val current = _runtimeState.value
         _runtimeState.value = current.copy(detectedGame = game)
         if (current.isRunningOrConnecting) {
@@ -350,7 +496,14 @@ class RpcController(context: Context) {
                 config.value,
                 game,
             )
-            syncQuickSettingsTile()
+        }
+        syncQuickSettingsTile()
+    }
+
+    private fun appendLog(message: String) {
+        val stamped = synchronized(timeFormat) { "${timeFormat.format(Date())}  $message" }
+        _runtimeState.update { state ->
+            state.copy(connectionLogs = (state.connectionLogs + stamped).takeLast(MAX_LOG_LINES))
         }
     }
 
@@ -367,5 +520,6 @@ class RpcController(context: Context) {
 
     companion object {
         private const val POLL_INTERVAL_MS = 4000L
+        private const val MAX_LOG_LINES = 20
     }
 }

@@ -27,12 +27,10 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Lightweight Discord Gateway WebSocket client built directly on OkHttp and org.json.
  * Never logs user tokens.
- *
- * Important: intentionally does NOT set OkHttp's pingInterval, because Discord Gateway
- * relies on application-level JSON OP 1 / OP 11 heartbeats rather than RFC-6455 pings.
  */
 class DiscordGatewayClient(
     private val onStateChange: (ConnectionState) -> Unit,
+    private val onLog: (String) -> Unit = {},
 ) {
     private val httpClient = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -55,10 +53,13 @@ class DiscordGatewayClient(
     private var currentConfig: RpcConfig = RpcConfig()
 
     @Volatile
-    private var currentDetectedGame: DetectedGame? = null
+    private var currentActiveGame: DetectedGame? = null
 
     @Volatile
     private var currentUsername: String? = null
+
+    @Volatile
+    private var isReady = false
 
     private var connectedAtEpochMs: Long = 0L
     private val sessionStartedAtEpochMs = AtomicLong(0L)
@@ -70,9 +71,10 @@ class DiscordGatewayClient(
     private val awaitingHeartbeatAck = AtomicBoolean(false)
     private val intentionallyStopped = AtomicBoolean(true)
 
-    fun connect(token: String, config: RpcConfig, detectedGame: DetectedGame? = null) {
+    fun connect(token: String, config: RpcConfig, activeGame: DetectedGame? = null) {
         val cleanedToken = sanitizeToken(token)
         if (cleanedToken.isEmpty()) {
+            onLog("Token is empty after cleanup")
             onStateChange(ConnectionState.Error(ErrorKind.TOKEN_MISSING))
             return
         }
@@ -85,9 +87,10 @@ class DiscordGatewayClient(
         heartbeatJob = null
 
         intentionallyStopped.set(false)
+        isReady = false
         currentToken = cleanedToken
         currentConfig = config
-        currentDetectedGame = detectedGame
+        currentActiveGame = activeGame
         currentUsername = null
         reconnectAttempt.set(0)
         lastSequence.set(-1)
@@ -98,17 +101,21 @@ class DiscordGatewayClient(
         openSocket()
     }
 
-    fun updatePresence(config: RpcConfig, detectedGame: DetectedGame? = currentDetectedGame) {
+    fun updatePresence(config: RpcConfig, activeGame: DetectedGame? = currentActiveGame) {
         currentConfig = config
-        currentDetectedGame = detectedGame
+        currentActiveGame = activeGame
         val socket = webSocket ?: return
-        if (intentionallyStopped.get()) return
-        val payload = buildPresencePayload(config, detectedGame)
-        socket.send(payload.toString())
+        if (intentionallyStopped.get() || !isReady) return
+        val payload = buildPresencePayload(config, activeGame)
+        val sent = socket.send(payload.toString())
+        val title = activeGame?.displayName ?: config.effectiveActivityName
+        val appIdNote = activeGame?.discordApplicationId?.let { " [appId]" } ?: ""
+        onLog(if (sent) "→ OP 3 Presence: $title$appIdNote" else "× OP 3 failed to send")
     }
 
     fun disconnect() {
         intentionallyStopped.set(true)
+        isReady = false
         socketGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
@@ -128,6 +135,7 @@ class DiscordGatewayClient(
         currentUsername = null
         lastSequence.set(-1)
         lastLatencyMs.set(-1L)
+        onLog("Disconnected")
         onStateChange(ConnectionState.Offline)
     }
 
@@ -140,11 +148,13 @@ class DiscordGatewayClient(
     private fun openSocket() {
         if (intentionallyStopped.get()) return
         heartbeatJob?.cancel()
+        isReady = false
         val oldSocket = webSocket
         webSocket = null
         oldSocket?.cancel()
 
         val generation = socketGeneration.incrementAndGet()
+        onLog("Opening $GATEWAY_URL")
         val request = Request.Builder()
             .url(GATEWAY_URL)
             .header("Origin", "https://discord.com")
@@ -152,6 +162,11 @@ class DiscordGatewayClient(
             .build()
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (generation != socketGeneration.get()) return
+                onLog("Socket opened (HTTP ${response.code})")
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (generation != socketGeneration.get()) return
                 handleGatewayMessage(webSocket, generation, text)
@@ -159,12 +174,14 @@ class DiscordGatewayClient(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (generation != socketGeneration.get()) return
+                onLog("← Closing ($code) ${reason.take(48)}".trim())
                 webSocket.close(NORMAL_CLOSE_CODE, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (generation != socketGeneration.get()) return
                 heartbeatJob?.cancel()
+                isReady = false
                 if (intentionallyStopped.get()) return
 
                 val detail = buildString {
@@ -175,6 +192,7 @@ class DiscordGatewayClient(
                         append(reason.take(60))
                     }
                 }
+                onLog("← Closed: $detail")
 
                 when (code) {
                     CLOSE_AUTH_FAILED -> {
@@ -197,20 +215,25 @@ class DiscordGatewayClient(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (generation != socketGeneration.get()) return
                 heartbeatJob?.cancel()
+                isReady = false
                 if (intentionallyStopped.get()) return
+
+                val detail = response?.code?.let { "HTTP $it" }
+                    ?: buildString {
+                        append(t.javaClass.simpleName.ifBlank { "NetworkError" })
+                        val msg = t.message?.take(48)
+                        if (!msg.isNullOrBlank()) {
+                            append(": ")
+                            append(msg)
+                        }
+                    }
+                onLog("× Failure: $detail")
 
                 if (response?.code == 401 || response?.code == 403) {
                     intentionallyStopped.set(true)
-                    onStateChange(
-                        ConnectionState.Error(
-                            ErrorKind.AUTH_FAILED,
-                            "HTTP ${response.code}",
-                        )
-                    )
+                    onStateChange(ConnectionState.Error(ErrorKind.AUTH_FAILED, detail))
                 } else {
-                    val reason = response?.code?.let { "HTTP $it" }
-                        ?: t.javaClass.simpleName.ifBlank { "Network error" }
-                    scheduleReconnect(reason = reason)
+                    scheduleReconnect(reason = detail)
                 }
             }
         })
@@ -227,13 +250,13 @@ class DiscordGatewayClient(
             lastSequence.set(json.optInt("s", lastSequence.get()))
         }
 
-        when (json.optInt("op", -1)) {
+        when (val op = json.optInt("op", -1)) {
             OP_HELLO -> {
                 val intervalMs = json.optJSONObject("d")
                     ?.optLong("heartbeat_interval", 41250L)
                     ?.coerceAtLeast(15000L)
                     ?: 41250L
-                // Identify first, then start the JSON OP 1 heartbeat loop.
+                onLog("← OP 10 Hello (${intervalMs}ms)")
                 sendIdentify(socket)
                 startHeartbeat(socket, generation, intervalMs)
             }
@@ -248,7 +271,7 @@ class DiscordGatewayClient(
                 if (sent > 0L) {
                     val latency = (System.currentTimeMillis() - sent).coerceAtLeast(1L)
                     lastLatencyMs.set(latency)
-                    if (!intentionallyStopped.get() && currentUsername != null) {
+                    if (!intentionallyStopped.get() && isReady) {
                         onStateChange(
                             ConnectionState.Live(
                                 username = currentUsername,
@@ -261,11 +284,13 @@ class DiscordGatewayClient(
             }
 
             OP_RECONNECT -> {
+                onLog("← OP 7 Reconnect requested")
                 scheduleReconnect(immediate = true, reason = "Server asked to reconnect")
             }
 
             OP_INVALID_SESSION -> {
-                scheduleReconnect(immediate = false, reason = "Session reset")
+                onLog("← OP 9 Invalid session")
+                scheduleReconnect(immediate = false, reason = "Invalid session")
             }
 
             OP_DISPATCH -> {
@@ -277,6 +302,8 @@ class DiscordGatewayClient(
                     currentUsername = globalName.ifBlank { username.ifBlank { "Discord" } }
                     connectedAtEpochMs = System.currentTimeMillis()
                     reconnectAttempt.set(0)
+                    isReady = true
+                    onLog("← OP 0 READY ($currentUsername)")
                     onStateChange(
                         ConnectionState.Live(
                             username = currentUsername,
@@ -284,9 +311,16 @@ class DiscordGatewayClient(
                             connectedAtEpochMs = connectedAtEpochMs,
                         )
                     )
-                    // Send initial OP 3 presence update right after READY
-                    socket.send(buildPresencePayload(currentConfig, currentDetectedGame).toString())
+                    // Push real presence right after READY
+                    val payload = buildPresencePayload(currentConfig, currentActiveGame)
+                    val sent = socket.send(payload.toString())
+                    val title = currentActiveGame?.displayName ?: currentConfig.effectiveActivityName
+                    onLog(if (sent) "→ OP 3 Presence: $title" else "× Initial OP 3 failed")
                 }
+            }
+
+            else -> {
+                if (op >= 0) onLog("← OP $op")
             }
         }
     }
@@ -295,10 +329,10 @@ class DiscordGatewayClient(
         heartbeatJob?.cancel()
         awaitingHeartbeatAck.set(false)
         heartbeatJob = scope.launch {
-            // Wait a calm fraction of the heartbeat interval before the first OP 1 heartbeat
             delay((intervalMs * 0.5).toLong().coerceAtLeast(5000L))
             while (isActive && !intentionallyStopped.get() && generation == socketGeneration.get()) {
                 if (awaitingHeartbeatAck.get()) {
+                    onLog("× Heartbeat ACK timeout")
                     scheduleReconnect(immediate = true, reason = "Heartbeat timeout")
                     break
                 }
@@ -326,56 +360,64 @@ class DiscordGatewayClient(
             put("browser", "Discord Android")
             put("device", "samsung")
         }
-        val presence = buildPresenceData(currentConfig, currentDetectedGame)
+        val emptyPresence = JSONObject().apply {
+            put("since", 0)
+            put("activities", JSONArray())
+            put("status", "online")
+            put("afk", false)
+        }
         val data = JSONObject().apply {
             put("token", token)
+            put("intents", 0)
             put("properties", properties)
-            put("presence", presence)
+            put("presence", emptyPresence)
             put("compress", false)
         }
         val payload = JSONObject().apply {
             put("op", OP_IDENTIFY)
             put("d", data)
         }
-        socket.send(payload.toString())
+        val sent = socket.send(payload.toString())
+        onLog(if (sent) "→ OP 2 Identify" else "× OP 2 Identify failed to send")
     }
 
     private fun buildPresencePayload(
         config: RpcConfig,
-        detectedGame: DetectedGame?,
+        activeGame: DetectedGame?,
     ): JSONObject {
         return JSONObject().apply {
             put("op", OP_PRESENCE_UPDATE)
-            put("d", buildPresenceData(config, detectedGame))
+            put("d", buildPresenceData(config, activeGame))
         }
     }
 
     private fun buildPresenceData(
         config: RpcConfig,
-        detectedGame: DetectedGame?,
+        activeGame: DetectedGame?,
     ): JSONObject {
         val activities = JSONArray()
         val trimmedStatus = config.customStatus.trim()
         val trimmedSubline = config.subline.trim()
-        val isAutoGameActive = config.autoDetectGames && detectedGame != null
+        val hasGame = activeGame != null
 
-        val activityTitle = if (isAutoGameActive) {
-            detectedGame.displayName
+        val activityTitle = if (hasGame) {
+            activeGame.displayName
         } else {
             config.effectiveActivityName
         }
-        val activityType = if (isAutoGameActive) {
-            0
-        } else {
-            config.activityKind.discordType
-        }
+        val activityType = if (hasGame) 0 else config.activityKind.discordType
         val stateLine = trimmedSubline.ifEmpty {
-            if (isAutoGameActive) config.effectiveActivityName else ""
+            if (hasGame) config.effectiveActivityName else ""
         }
 
         val mainActivity = JSONObject().apply {
             put("name", activityTitle)
             put("type", activityType)
+            // Attach official Discord detectable application_id so Discord renders the real game icon
+            if (hasGame && !activeGame.discordApplicationId.isNullOrBlank()) {
+                put("application_id", activeGame.discordApplicationId)
+                put("assets", JSONObject().put("large_text", activeGame.displayName))
+            }
             if (trimmedStatus.isNotEmpty()) {
                 put("details", trimmedStatus)
             }
@@ -383,8 +425,8 @@ class DiscordGatewayClient(
                 put("state", stateLine)
             }
             if (config.showElapsedTimer) {
-                val startMs = if (isAutoGameActive) {
-                    detectedGame.startedAtEpochMs
+                val startMs = if (hasGame) {
+                    activeGame.startedAtEpochMs
                 } else {
                     sessionStartedAtEpochMs.get().takeIf { it > 0L }
                         ?: System.currentTimeMillis()
@@ -430,6 +472,7 @@ class DiscordGatewayClient(
         val attempt = reconnectAttempt.incrementAndGet()
         if (attempt > MAX_RECONNECT_ATTEMPTS) {
             intentionallyStopped.set(true)
+            onLog("Gave up after $MAX_RECONNECT_ATTEMPTS attempts")
             onStateChange(ConnectionState.Error(ErrorKind.NETWORK, reason))
             return
         }
@@ -437,8 +480,9 @@ class DiscordGatewayClient(
         val backoffMs = if (immediate) {
             1500L
         } else {
-            (2000L * (1L shl (attempt - 1).coerceAtMost(4))).coerceAtMost(20000L)
+            (2000L * (1L shl (attempt - 1).coerceAtMost(3))).coerceAtMost(16000L)
         }
+        onLog("Retrying in ${backoffMs / 1000}s (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)")
         reconnectJob = scope.launch {
             delay(backoffMs)
             if (!intentionallyStopped.get()) {

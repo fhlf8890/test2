@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,13 +12,19 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,7 +54,9 @@ import com.example.ui.theme.StatusLiveGreen
 @Composable
 fun InstalledGamesSheet(
     apps: List<LaunchableApp>,
-    onToggleApp: (String) -> Unit,
+    pinnedGamePackage: String?,
+    onSelectFakeGame: (LaunchableApp) -> Unit,
+    onToggleCustomAuto: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -69,19 +79,22 @@ fun InstalledGamesSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp)
+                .padding(horizontal = 20.dp)
                 .padding(bottom = 16.dp)
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
-                    text = stringResource(R.string.games_sheet_title),
+                    text = "Installed games & apps",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = stringResource(R.string.games_sheet_subtitle),
+                    text = "Tap Play to fake-play any game on Discord without opening it.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -95,7 +108,7 @@ fun InstalledGamesSheet(
                     .testTag("games_search_input"),
                 placeholder = { Text(stringResource(R.string.games_sheet_search_placeholder)) },
                 singleLine = true,
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(16.dp),
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Search,
@@ -133,78 +146,97 @@ fun InstalledGamesSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp),
+                        .heightIn(max = 440.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(filtered, key = { it.packageName }) { app ->
+                        val isPinned = pinnedGamePackage == app.packageName
                         Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (isPinned) {
+                                StatusLiveGreen.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainer
+                            },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
+                                AppIconBadge(
+                                    packageName = app.packageName,
+                                    contentDescription = app.label,
+                                    size = 42.dp,
+                                    cornerRadius = 11.dp,
+                                )
+
                                 Column(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Text(
-                                            text = app.label,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        if (app.isAutoDetectedGame) {
-                                            Surface(
-                                                shape = RoundedCornerShape(50),
-                                                color = StatusLiveGreen.copy(alpha = 0.14f),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.games_sheet_auto_badge),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = StatusLiveGreen,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                        } else if (app.isCustomEnabled) {
-                                            Surface(
-                                                shape = RoundedCornerShape(50),
-                                                color = MaterialTheme.colorScheme.primaryContainer,
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.games_sheet_custom_badge),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                        }
-                                    }
                                     Text(
-                                        text = app.packageName,
+                                        text = app.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = when {
+                                            isPinned -> "Pinned as Playing"
+                                            app.isAutoDetectedGame -> "Game · Auto-detected"
+                                            app.isCustomEnabled -> "Added to auto-detect"
+                                            else -> app.packageName
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (isPinned) StatusLiveGreen else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
 
-                                Switch(
-                                    checked = app.isAutoDetectedGame || app.isCustomEnabled,
-                                    enabled = !app.isAutoDetectedGame,
-                                    onCheckedChange = { onToggleApp(app.packageName) },
-                                )
+                                if (isPinned) {
+                                    Button(
+                                        onClick = { onSelectFakeGame(app) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = StatusLiveGreen,
+                                            contentColor = Color(0xFF0A140D),
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Active", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                } else {
+                                    FilledTonalButton(
+                                        onClick = { onSelectFakeGame(app) },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text("Play", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+
+                                if (!app.isAutoDetectedGame) {
+                                    Switch(
+                                        checked = app.isCustomEnabled,
+                                        onCheckedChange = { onToggleCustomAuto(app.packageName) },
+                                    )
+                                }
                             }
                         }
                     }

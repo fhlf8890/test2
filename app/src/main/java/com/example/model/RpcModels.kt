@@ -16,6 +16,8 @@ data class DetectedGame(
     val packageName: String,
     val displayName: String,
     val startedAtEpochMs: Long = System.currentTimeMillis(),
+    val discordApplicationId: String? = null,
+    val isManualFake: Boolean = false,
 )
 
 data class LaunchableApp(
@@ -60,11 +62,16 @@ data class RpcConfig(
     val syncCustomBubble: Boolean = true,
     val autoDetectGames: Boolean = true,
     val customGamePackages: Set<String> = emptySet(),
+    val pinnedGamePackage: String? = null,
+    val pinnedGameName: String? = null,
     val presets: List<String> = DEFAULT_PRESETS,
     val hasToken: Boolean = false,
 ) {
     val effectiveActivityName: String
         get() = activityName.trim().ifEmpty { DEFAULT_ACTIVITY_NAME }
+
+    val hasPinnedGame: Boolean
+        get() = !pinnedGamePackage.isNullOrBlank() && !pinnedGameName.isNullOrBlank()
 
     companion object {
         const val DEFAULT_ACTIVITY_NAME = "samsung"
@@ -84,6 +91,7 @@ data class RpcRuntimeState(
     val activeSinceEpochMs: Long? = null,
     val detectedGame: DetectedGame? = null,
     val hasUsageAccess: Boolean = false,
+    val connectionLogs: List<String> = emptyList(),
 ) {
     val isRunningOrConnecting: Boolean
         get() = connectionState is ConnectionState.Live ||
