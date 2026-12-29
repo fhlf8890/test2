@@ -69,7 +69,7 @@
     <string name="diagnostics_gateway">Gateway</string>
     <string name="diagnostics_latency">Ping</string>
     <string name="diagnostics_user">Account</string>
-    <string name="error_auth_failed">Discord rejected or invalidated this token (4004). Unofficial user-token Gateway connections can trigger auto-logout — check your Discord account and avoid repeated retries.</string>
+    <string name="error_auth_failed">Discord closed or rejected this session (4003/4004). Unofficial user-token Gateway connections can trigger auto-logout — check your Discord account and avoid repeated retries.</string>
     <string name="error_empty_token">Please enter a Discord token first.</string>
     <string name="error_network">Unable to reach Discord Gateway. Check your connection.</string>
     <string name="error_service_timeout">Background time limit reached. Tap to reconnect.</string>

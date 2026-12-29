@@ -234,7 +234,8 @@ class DiscordGatewayClient(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (generation != socketGeneration.get()) return
                 val livedMs = if (connectedAtEpochMs > 0L) System.currentTimeMillis() - connectedAtEpochMs else 0L
-                val wasShortLived = isReady && livedMs < SHORT_SESSION_THRESHOLD_MS
+                val wasReady = isReady
+                val wasShortLived = wasReady && livedMs < SHORT_SESSION_THRESHOLD_MS
                 heartbeatJob?.cancel()
                 presenceJob?.cancel()
                 isReady = false
@@ -248,11 +249,17 @@ class DiscordGatewayClient(
                         append(reason.take(60))
                     }
                 }
-                onLog("← Closed: $detail")
+                if (wasReady) {
+                    onLog("← Closed after ${livedMs}ms: $detail")
+                } else {
+                    onLog("← Closed: $detail")
+                }
 
                 when (code) {
-                    CLOSE_AUTH_FAILED -> {
-                        // 4004 is strictly non-reconnectable; stop immediately to protect the account
+                    CLOSE_NOT_AUTHENTICATED,
+                    CLOSE_AUTH_FAILED,
+                    -> {
+                        // 4003/4004 are non-reconnectable; stop immediately instead of retrying a revoked session
                         intentionallyStopped.set(true)
                         onStateChange(ConnectionState.Error(ErrorKind.AUTH_FAILED, detail))
                     }
@@ -563,6 +570,7 @@ class DiscordGatewayClient(
         private const val USER_AGENT_ANDROID = "Discord-Android/260015"
 
         private const val NORMAL_CLOSE_CODE = 1000
+        private const val CLOSE_NOT_AUTHENTICATED = 4003
         private const val CLOSE_AUTH_FAILED = 4004
         private const val CLOSE_INVALID_API_VERSION = 4012
         private const val CLOSE_INVALID_INTENTS = 4013
