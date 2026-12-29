@@ -39,7 +39,7 @@ class SamsungRpcService : Service() {
                 return START_NOT_STICKY
             }
 
-            else -> {
+            ACTION_START -> {
                 val notification = buildNotification(
                     context = this,
                     state = controller.runtimeState.value.connectionState,
@@ -59,9 +59,14 @@ class SamsungRpcService : Service() {
                     isServiceRunning = false
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf()
-                    return START_NOT_STICKY
                 }
-                return START_STICKY
+                return START_NOT_STICKY
+            }
+
+            else -> {
+                isServiceRunning = false
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
     }

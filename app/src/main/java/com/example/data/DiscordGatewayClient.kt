@@ -38,12 +38,13 @@ class DiscordGatewayClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .connectTimeout(20, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
         .build()
 
     private var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
+    private var presenceJob: Job? = null
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -64,20 +65,34 @@ class DiscordGatewayClient(
     private var isReady = false
 
     private var connectedAtEpochMs: Long = 0L
+    private var lastPresenceSentAtMs: Long = 0L
+    private var lastPresencePayloadHash: String? = null
     private val sessionStartedAtEpochMs = AtomicLong(0L)
     private val socketGeneration = AtomicLong(0L)
     private val lastSequence = AtomicInteger(-1)
     private val lastHeartbeatSentMs = AtomicLong(0L)
     private val lastLatencyMs = AtomicLong(-1L)
     private val reconnectAttempt = AtomicInteger(0)
-    private val awaitingHeartbeatAck = AtomicBoolean(false)
+    private val missedHeartbeatAcks = AtomicInteger(0)
+    private val rapidDropCount = AtomicInteger(0)
     private val intentionallyStopped = AtomicBoolean(true)
+
+    fun isActiveOrConnecting(): Boolean {
+        return !intentionallyStopped.get() && webSocket != null
+    }
 
     fun connect(token: String, config: RpcConfig, activeGame: DetectedGame? = null) {
         val cleanedToken = sanitizeToken(token)
         if (cleanedToken.isEmpty()) {
             onLog("Token is empty after cleanup")
             onStateChange(ConnectionState.Error(ErrorKind.TOKEN_MISSING))
+            return
+        }
+        // Prevent duplicate concurrent handshakes (e.g., service + fallback firing together)
+        if (!intentionallyStopped.get() && webSocket != null && currentToken == cleanedToken) {
+            currentConfig = config
+            currentActiveGame = activeGame
+            onLog("Already connecting/connected — skipping duplicate connect")
             return
         }
         if (scope.coroutineContext[Job]?.isActive != true) {
@@ -87,6 +102,8 @@ class DiscordGatewayClient(
         reconnectJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        presenceJob?.cancel()
+        presenceJob = null
 
         intentionallyStopped.set(false)
         isReady = false
@@ -94,7 +111,11 @@ class DiscordGatewayClient(
         currentConfig = config
         currentActiveGame = activeGame
         currentUsername = null
+        lastPresenceSentAtMs = 0L
+        lastPresencePayloadHash = null
         reconnectAttempt.set(0)
+        missedHeartbeatAcks.set(0)
+        rapidDropCount.set(0)
         lastSequence.set(-1)
         lastLatencyMs.set(-1L)
         sessionStartedAtEpochMs.set(System.currentTimeMillis())
@@ -107,13 +128,36 @@ class DiscordGatewayClient(
     fun updatePresence(config: RpcConfig, activeGame: DetectedGame? = currentActiveGame) {
         currentConfig = config
         currentActiveGame = activeGame
-        val socket = webSocket ?: return
-        if (intentionallyStopped.get() || !isReady) return
-        val payload = buildPresencePayload(config, activeGame)
-        val sent = socket.send(payload.toString())
-        val title = activeGame?.displayName ?: config.effectiveActivityName
-        val appIdNote = activeGame?.discordApplicationId?.let { " [icon]" } ?: ""
-        onLog(if (sent) "→ OP 3 Presence: $title$appIdNote" else "× OP 3 failed to send")
+        if (intentionallyStopped.get() || !isReady || webSocket == null) return
+        schedulePresenceUpdate(delayMs = 0L)
+    }
+
+    private fun schedulePresenceUpdate(delayMs: Long) {
+        presenceJob?.cancel()
+        presenceJob = scope.launch {
+            val now = System.currentTimeMillis()
+            val sinceLast = now - lastPresenceSentAtMs
+            val cooldownWait = if (lastPresenceSentAtMs == 0L) 0L else (PRESENCE_COOLDOWN_MS - sinceLast).coerceAtLeast(0L)
+            val waitMs = maxOf(delayMs, cooldownWait)
+            if (waitMs > 0L) delay(waitMs)
+
+            val socket = webSocket ?: return@launch
+            if (intentionallyStopped.get() || !isReady) return@launch
+
+            val cfg = currentConfig
+            val game = currentActiveGame
+            val payloadStr = buildPresencePayload(cfg, game).toString()
+            if (payloadStr == lastPresencePayloadHash) return@launch
+
+            val sent = socket.send(payloadStr)
+            if (sent) {
+                lastPresenceSentAtMs = System.currentTimeMillis()
+                lastPresencePayloadHash = payloadStr
+            }
+            val title = game?.displayName ?: cfg.effectiveActivityName
+            val appIdNote = game?.discordApplicationId?.let { " [icon]" } ?: ""
+            onLog(if (sent) "→ OP 3 Presence: $title$appIdNote" else "× OP 3 failed to send")
+        }
     }
 
     fun disconnect(emitOfflineState: Boolean = true) {
@@ -124,6 +168,8 @@ class DiscordGatewayClient(
         reconnectJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        presenceJob?.cancel()
+        presenceJob = null
         val socket = webSocket
         webSocket = null
         if (socket != null) {
@@ -136,6 +182,8 @@ class DiscordGatewayClient(
         }
         currentToken = null
         currentUsername = null
+        lastPresenceSentAtMs = 0L
+        lastPresencePayloadHash = null
         lastSequence.set(-1)
         lastLatencyMs.set(-1L)
         if (emitOfflineState && !wasAlreadyStopped) {
@@ -185,7 +233,10 @@ class DiscordGatewayClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (generation != socketGeneration.get()) return
+                val livedMs = if (connectedAtEpochMs > 0L) System.currentTimeMillis() - connectedAtEpochMs else 0L
+                val wasShortLived = isReady && livedMs < SHORT_SESSION_THRESHOLD_MS
                 heartbeatJob?.cancel()
+                presenceJob?.cancel()
                 isReady = false
                 if (intentionallyStopped.get()) return
 
@@ -214,7 +265,15 @@ class DiscordGatewayClient(
                         onStateChange(ConnectionState.Error(ErrorKind.NETWORK, detail))
                     }
 
-                    else -> scheduleReconnect(reason = detail)
+                    else -> {
+                        if (wasShortLived && rapidDropCount.incrementAndGet() >= MAX_RAPID_DROPS) {
+                            intentionallyStopped.set(true)
+                            onLog("Stopped: session closed right after connecting")
+                            onStateChange(ConnectionState.Error(ErrorKind.NETWORK, detail))
+                        } else {
+                            scheduleReconnect(reason = detail)
+                        }
+                    }
                 }
             }
 
@@ -270,7 +329,7 @@ class DiscordGatewayClient(
             OP_HEARTBEAT -> sendHeartbeat(socket)
 
             OP_HEARTBEAT_ACK -> {
-                awaitingHeartbeatAck.set(false)
+                missedHeartbeatAcks.set(0)
                 val sent = lastHeartbeatSentMs.get()
                 if (sent > 0L) {
                     val latency = (System.currentTimeMillis() - sent).coerceAtLeast(1L)
@@ -289,12 +348,12 @@ class DiscordGatewayClient(
 
             OP_RECONNECT -> {
                 onLog("← OP 7 Reconnect requested")
-                scheduleReconnect(immediate = true, reason = "Server asked to reconnect")
+                scheduleReconnect(reason = "Server asked to reconnect")
             }
 
             OP_INVALID_SESSION -> {
                 onLog("← OP 9 Invalid session")
-                scheduleReconnect(immediate = false, reason = "Invalid session")
+                scheduleReconnect(reason = "Invalid session")
             }
 
             OP_DISPATCH -> {
@@ -305,6 +364,7 @@ class DiscordGatewayClient(
                     val username = userObj?.optString("username").orEmpty()
                     currentUsername = globalName.ifBlank { username.ifBlank { "Discord" } }
                     connectedAtEpochMs = System.currentTimeMillis()
+                    lastPresencePayloadHash = null
                     reconnectAttempt.set(0)
                     isReady = true
                     onLog("← OP 0 READY ($currentUsername)")
@@ -315,10 +375,8 @@ class DiscordGatewayClient(
                             connectedAtEpochMs = connectedAtEpochMs,
                         )
                     )
-                    val payload = buildPresencePayload(currentConfig, currentActiveGame)
-                    val sent = socket.send(payload.toString())
-                    val title = currentActiveGame?.displayName ?: currentConfig.effectiveActivityName
-                    onLog(if (sent) "→ OP 3 Presence: $title" else "× Initial OP 3 failed")
+                    // Wait briefly after READY so we send one calm OP 3 instead of bursting immediately
+                    schedulePresenceUpdate(delayMs = INITIAL_PRESENCE_DELAY_MS)
                 }
             }
 
@@ -330,13 +388,14 @@ class DiscordGatewayClient(
 
     private fun startHeartbeat(socket: WebSocket, generation: Long, intervalMs: Long) {
         heartbeatJob?.cancel()
-        awaitingHeartbeatAck.set(false)
+        missedHeartbeatAcks.set(0)
         heartbeatJob = scope.launch {
-            delay((intervalMs * 0.5).toLong().coerceAtLeast(5000L))
+            val jitter = 0.6 + (Math.random() * 0.35)
+            delay((intervalMs * jitter).toLong().coerceAtLeast(10000L))
             while (isActive && !intentionallyStopped.get() && generation == socketGeneration.get()) {
-                if (awaitingHeartbeatAck.get()) {
+                if (missedHeartbeatAcks.get() >= MAX_MISSED_ACKS) {
                     onLog("× Heartbeat ACK timeout")
-                    scheduleReconnect(immediate = true, reason = "Heartbeat timeout")
+                    scheduleReconnect(reason = "Heartbeat timeout")
                     break
                 }
                 sendHeartbeat(socket)
@@ -351,7 +410,7 @@ class DiscordGatewayClient(
             put("op", OP_HEARTBEAT)
             put("d", if (seq >= 0) seq else JSONObject.NULL)
         }
-        awaitingHeartbeatAck.set(true)
+        missedHeartbeatAcks.incrementAndGet()
         lastHeartbeatSentMs.set(System.currentTimeMillis())
         socket.send(payload.toString())
     }
@@ -459,7 +518,7 @@ class DiscordGatewayClient(
         }
     }
 
-    private fun scheduleReconnect(immediate: Boolean = false, reason: String? = null) {
+    private fun scheduleReconnect(reason: String? = null) {
         if (intentionallyStopped.get()) return
         reconnectJob?.cancel()
         val attempt = reconnectAttempt.incrementAndGet()
@@ -470,11 +529,9 @@ class DiscordGatewayClient(
             return
         }
         onStateChange(ConnectionState.Reconnecting(attempt, reason))
-        val backoffMs = if (immediate) {
-            1500L
-        } else {
-            (2000L * (1L shl (attempt - 1).coerceAtMost(3))).coerceAtMost(16000L)
-        }
+        val baseBackoff = (5000L * (1L shl (attempt - 1).coerceAtMost(3))).coerceAtMost(40000L)
+        val jitterMs = (Math.random() * 2000.0).toLong()
+        val backoffMs = baseBackoff + jitterMs
         onLog("Retrying in ${backoffMs / 1000}s (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)")
         reconnectJob = scope.launch {
             delay(backoffMs)
@@ -510,7 +567,12 @@ class DiscordGatewayClient(
         private const val CLOSE_INVALID_API_VERSION = 4012
         private const val CLOSE_INVALID_INTENTS = 4013
         private const val CLOSE_DISALLOWED_INTENTS = 4014
-        private const val MAX_RECONNECT_ATTEMPTS = 5
+        private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val MAX_MISSED_ACKS = 2
+        private const val MAX_RAPID_DROPS = 2
+        private const val SHORT_SESSION_THRESHOLD_MS = 15_000L
+        private const val INITIAL_PRESENCE_DELAY_MS = 1_800L
+        private const val PRESENCE_COOLDOWN_MS = 4_500L
 
         private const val OP_DISPATCH = 0
         private const val OP_HEARTBEAT = 1

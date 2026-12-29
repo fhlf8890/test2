@@ -345,6 +345,9 @@ class RpcController(context: Context) {
 
     internal fun connectGatewayInternal() {
         serviceFallbackJob?.cancel()
+        if (gatewayClient.isActiveOrConnecting()) {
+            return
+        }
         val token = preferences.getToken()
         if (token.isNullOrBlank()) {
             _runtimeState.value = _runtimeState.value.copy(
@@ -519,7 +522,7 @@ class RpcController(context: Context) {
     }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 4000L
+        private const val POLL_INTERVAL_MS = 8000L
         private const val MAX_LOG_LINES = 20
     }
 }
